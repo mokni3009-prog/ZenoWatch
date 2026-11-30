@@ -1,0 +1,93 @@
+{
+  "expo": {
+    "name": "Zeno Watch",
+    "slug": "zeno-watch",
+    "version": "1.0.0",
+    "orientation": "default",
+    "icon": "./assets/images/icon.png",
+    "scheme": "zenowatch",
+    "userInterfaceStyle": "automatic",
+    "newArchEnabled": true,
+    "jsEngine": "hermes",
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.zenowatch.app"
+    },
+    "android": {
+      "adaptiveIcon": {
+        "backgroundColor": "#0A1628",
+        "foregroundImage": "./assets/images/android-icon-foreground.png",
+        "monochromeImage": "./assets/images/android-icon-monochrome.png"
+      },
+      "edgeToEdgeEnabled": true,
+      "predictiveBackGestureEnabled": false,
+      "package": "com.zenowatch.app",
+      "versionCode": 1,
+      "allowBackup": false,
+      "jsEngine": "hermes",
+      "permissions": [
+        "REQUEST_INSTALL_PACKAGES"
+      ]
+    },
+    "web": {
+      "output": "single",
+      "favicon": "./assets/images/icon.png"
+    },
+    "plugins": [
+      [
+        "@react-native-tvos/config-tv",
+        {
+          "isTV": true,
+          "androidTVBanner": "./assets/images/android-tv-banner.png"
+        }
+      ],
+      [
+        "./plugins/withNetworkSecurityConfig",
+        {}
+      ],
+      "./plugins/withTvDpadRepeatLimit",
+      [
+        "./modules/tv-channel/plugin"
+      ],
+      [
+        "./modules/tv-player/plugin"
+      ],
+      [
+        "./modules/crash-handler/plugin"
+      ],
+      [
+        "./modules/logcat-reader/plugin"
+      ],
+      [
+        "./modules/dynamic-color/plugin"
+      ],
+      [
+        "./plugins/withAbiSplits",
+        {}
+      ],
+      [
+        "expo-splash-screen",
+        {
+          "image": "./assets/images/splash-icon.png",
+          "imageWidth": 250,
+          "resizeMode": "contain",
+          "backgroundColor": "#0A1628",
+          "dark": {
+            "backgroundColor": "#0A1628"
+          }
+        }
+      ],
+      "expo-web-browser",
+      [
+        "expo-screen-orientation",
+        {
+          "initialOrientation": "DEFAULT"
+        }
+      ],
+      "expo-font"
+    ],
+    "experiments": {
+      "reactCompiler": true
+    }
+  }
+}

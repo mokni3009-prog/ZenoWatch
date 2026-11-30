@@ -1,0 +1,58 @@
+Categories:
+  - Multimedia
+License: MIT
+AuthorName: dereferencex
+SourceCode: https://github.com/mokni3009-prog/ZenoWatch
+IssueTracker: https://github.com/mokni3009-prog/ZenoWatch/issues
+Changelog: https://github.com/mokni3009-prog/ZenoWatch/releases
+Donate: https://github.com/sponsors/dereferencex
+
+RepoType: git
+Repo: https://github.com/mokni3009-prog/ZenoWatch
+
+Binaries: ~
+
+Builds:
+  - versionName: 1.0.0
+    versionCode: 1
+    commit: fbd59a7f57711b4fbef216e5d48331d922fd8d83
+    sudo:
+      - apt-get update
+      - apt-get install -y nodejs npm
+    init:
+      - npm ci
+      - ZENO_WATCH_FDROID=1 npx expo prebuild --no-install
+    subdir: android
+    gradle: yes
+    output: app/build/outputs/apk/release/app-release.apk
+    scanignore:
+      - node_modules
+
+AutoUpdateMode: Version
+UpdateCheckMode: Tags
+UpdateCheckData: app.json|"versionCode":\s*(\d+)|app.json|"version":\s*"([^"]+)"
+CurrentVersion: 1.0.0
+CurrentVersionCode: 1
+
+MaintainerNotes: |
+  STATUS: ready — prepared for release v1.0.0 (versionCode 1): Zeno Watch,
+  based on Prysm 1.5.1, without Xtream / EPG / Stalker, under the new name.
+  Builds.commit still points at fbd59a7 (v1.4.2) — repoint it at the
+  v1.0.0 release commit when tagging. Build from that commit with the recipe below.
+
+  Build recipe: npm ci installs FLOSS JS deps from npm; ZENO_WATCH_FDROID=1 makes
+  app.config.js strip REQUEST_INSTALL_PACKAGES and set extra.isFdroid, which
+  hides the in-app self-updater so updates come via the F-Droid client.
+  npx expo prebuild generates the android/ project from source at build time.
+
+  scanignore: node_modules holds FLOSS JS deps resolved from npm at build
+  time. Native deps (androidx.media3, org.videolan.android:libvlc-all,
+  com.squareup.okhttp3:okhttp, Hermes engine) come from Maven Central /
+  Google Maven and are all FLOSS.
+
+  usesCleartextTraffic=true is required because the app plays user-supplied
+  IPTV streams over http://; expected for a media player.
+
+  If Node.js from Debian stable is too old for Expo SDK 54, install a newer
+  Node via nvm/nodesource in the sudo block. If the build emits per-ABI APKs
+  (ABI splits) instead of a universal APK, add VercodeOperation entries.
