@@ -58,7 +58,6 @@ export default function RootStackNavigator() {
         component={SetupScreen}
         options={{
           headerShown: false,
-          presentation: "modal",
           animation: "slide_from_bottom",
         }}
       />

@@ -5,6 +5,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioning: [S
 
 ---
 
+## [1.0.2] — 2026-11-30
+
+### Fixed
+- **«Add Playlist» screen was blank** — opening Settings → Add Playlist (or the home «Change Playlist» tile) showed only the title and the X button, the rest of the screen black, with no error and no crash report. Root cause: the Setup screen was the only screen in the app using `presentation: "modal"`, which react-native-screens 4.16 implements on Android as a bottom-sheet dialog (`BottomSheetDialogFragment`, fit-to-contents measurement). That sheet path broke when v1.0.1 forced the whole app to landscape + immersive fullscreen: the dialog measured the screen's scrollable form at zero height, so only the intrinsically-sized header painted and the rest showed the dialog window's black background. The JS screen itself was correct (same code as Prysm; layout reproduction shows the form visible). Fix: Setup is now a normal push screen (`presentation` removed, default card) — the same presentation every other working screen uses — keeping the `slide_from_bottom` animation, so it still slides up from the bottom. No UI element added, no feature added, no other screen touched.
+- **Error-report sending path verified, no fix needed** — the reporter is installed first at startup, queues durably to files, and POSTs to the shared Zeno crash-reporter worker; the worker was probed live (400 `message required` on an empty payload, 403 on a keyless count read — the route is live and the Zeno Watch payload shape is accepted). Zero reports had arrived because the blank screen throws no error (a silent layout bug produces nothing to report), not because sending is broken.
+
 ## [1.0.1] — 2026-11-30
 
 ### Added

@@ -13,8 +13,8 @@ Repo: https://github.com/mokni3009-prog/ZenoWatch
 Binaries: ~
 
 Builds:
-  - versionName: 1.0.1
-    versionCode: 2
+  - versionName: 1.0.2
+    versionCode: 3
     commit: fbd59a7f57711b4fbef216e5d48331d922fd8d83
     sudo:
       - apt-get update
@@ -31,11 +31,11 @@ Builds:
 AutoUpdateMode: Version
 UpdateCheckMode: Tags
 UpdateCheckData: app.json|"versionCode":\s*(\d+)|app.json|"version":\s*"([^"]+)"
-CurrentVersion: 1.0.1
-CurrentVersionCode: 2
+CurrentVersion: 1.0.2
+CurrentVersionCode: 3
 
 MaintainerNotes: |
-  STATUS: ready — prepared for release v1.0.1 (versionCode 2): Zeno Watch,
+  STATUS: ready — prepared for release v1.0.2 (versionCode 3): Zeno Watch,
   based on Prysm 1.5.1, without Xtream / EPG / Stalker, under the new name.
   Builds.commit still points at fbd59a7 (v1.4.2) — repoint it at the
   v1.0.0 release commit when tagging. Build from that commit with the recipe below.
