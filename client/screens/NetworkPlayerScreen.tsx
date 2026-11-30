@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect } from "react";
+import React, { useCallback } from "react";
 import { View, StatusBar, Pressable, StyleSheet, Platform } from "react-native";
 import { useNavigation, useRoute, RouteProp } from "@react-navigation/native";
 import { NativeStackNavigationProp } from "@react-navigation/native-stack";
@@ -13,6 +13,7 @@ import {
 import { useTheme } from "@/hooks/useTheme";
 import { Spacing, BorderRadius } from "@/constants/theme";
 import { RootStackParamList } from "@/navigation/RootStackNavigator";
+import { useImmersiveFullscreen } from "@/hooks/useImmersiveFullscreen";
 import { USER_AGENT_STRINGS, UserAgent } from "@/lib/storage";
 import { usePlaylist } from "@/context/PlaylistContext";
 
@@ -23,33 +24,6 @@ type NetworkPlayerNavProp = NativeStackNavigationProp<
   RootStackParamList,
   "NetworkPlayer"
 >;
-
-let NavigationBarModule: any = null;
-
-async function loadNavBar() {
-  if (Platform.OS === "android" && !NavigationBarModule) {
-    try {
-      NavigationBarModule = require("expo-navigation-bar");
-    } catch {}
-  }
-}
-
-async function hideNavBar() {
-  if (Platform.OS === "android" && NavigationBarModule) {
-    try {
-      await NavigationBarModule.setVisibilityAsync("hidden");
-      await NavigationBarModule.setBehaviorAsync("overlay-swipe");
-    } catch {}
-  }
-}
-
-async function showNavBar() {
-  if (Platform.OS === "android" && NavigationBarModule) {
-    try {
-      await NavigationBarModule.setVisibilityAsync("visible");
-    } catch {}
-  }
-}
 
 /** Safe trim — returns "" if value is null/undefined (guards against corrupted AsyncStorage). */
 function safeTrim(value: string | null | undefined): string {
@@ -72,12 +46,9 @@ export default function NetworkPlayerScreen() {
   const { settings } = usePlaylist();
   const { theme } = useTheme();
 
-  useEffect(() => {
-    loadNavBar().then(() => hideNavBar());
-    return () => {
-      showNavBar();
-    };
-  }, []);
+  // Full player opens directly in immersive-sticky full screen and stays
+  // there (re-applied on focus gain / app resume) until the player closes.
+  useImmersiveFullscreen();
 
   const handleBack = useCallback(() => {
     if (!isTV) Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
@@ -103,7 +74,9 @@ export default function NetworkPlayerScreen() {
       // Unknown DRM scheme — do not silently default to clearkey. Log and skip
       // DRM configuration so ExoPlayer attempts cleartext playback rather than
       // trying an incorrect DRM scheme which would always fail.
-      console.warn(`[NetworkPlayer] Unknown DRM scheme "${config.drmScheme}" — DRM disabled`);
+      console.warn(
+        `[NetworkPlayer] Unknown DRM scheme "${config.drmScheme}" — DRM disabled`,
+      );
       return undefined;
     }
 
@@ -154,7 +127,10 @@ export default function NetworkPlayerScreen() {
         </ThemedText>
         <Pressable
           onPress={handleBack}
-          style={[styles.errorButton, { backgroundColor: theme.primary + "30" }]}
+          style={[
+            styles.errorButton,
+            { backgroundColor: theme.primary + "30" },
+          ]}
           focusable={true}
           hasTVPreferredFocus={true}
           accessibilityLabel="Go back"

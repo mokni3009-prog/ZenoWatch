@@ -30,6 +30,11 @@ class PlayerManager(
     // natively (error auto-fallback), not just via TvPlayerView.setPlayerEngine.
     var onEngineChanged: ((PlayerEngine) -> Unit)? = null
 
+    // Engine-switch history for player-error reports (newest last, capped
+    // at 10): {from, to, reason ("manual" | "error-fallback"), ts}.
+    // Attached to the error envelope in ForwardingCallbacks.onError.
+    private val engineSwitchHistory = mutableListOf<Map<String, Any>>()
+
     data class LoadParams(
         val url: String,
         val headers: Map<String, String>,
@@ -49,7 +54,7 @@ class PlayerManager(
 
     fun getCurrentEngine(): PlayerEngine = currentEngine
 
-    fun switchEngine(newEngine: PlayerEngine) {
+    fun switchEngine(newEngine: PlayerEngine, reason: String = "manual") {
         if (isSwitching) {
             Log.w(TAG, "Engine switch already in progress, ignoring request")
             return
@@ -60,6 +65,17 @@ class PlayerManager(
         }
 
         Log.d(TAG, "Switching engine from $currentEngine to $newEngine")
+        engineSwitchHistory.add(
+            mapOf(
+                "from" to currentEngine.name.lowercase(),
+                "to" to newEngine.name.lowercase(),
+                "reason" to reason,
+                "ts" to System.currentTimeMillis(),
+            ),
+        )
+        if (engineSwitchHistory.size > 10) {
+            engineSwitchHistory.removeAt(0)
+        }
         isSwitching = true
 
         val savedPosition = activeController?.getCurrentPosition() ?: 0L
@@ -213,7 +229,7 @@ class PlayerManager(
         if (currentEngine == PlayerEngine.VLC && hasDrm) {
             Log.e(TAG, "VLC cannot play DRM content — auto-switching to ExoPlayer")
             consecutiveErrorCount = 0
-            switchEngine(PlayerEngine.EXOPLAYER)
+            switchEngine(PlayerEngine.EXOPLAYER, "error-fallback")
             return
         }
 
@@ -223,7 +239,7 @@ class PlayerManager(
                 return
             }
             Log.e(TAG, "Max consecutive errors reached, auto-switching to VLC")
-            switchEngine(PlayerEngine.VLC)
+            switchEngine(PlayerEngine.VLC, "error-fallback")
         }
     }
 
@@ -272,12 +288,25 @@ class PlayerManager(
         }
 
         override fun onError(message: String) {
-            // DRM errors are prefixed with "DRM_ERROR:" by ExoPlayerController and
-            // VlcPlayerController. Pass this flag to reportError() so it doesn't
-            // offer the VLC fallback for errors that VLC also cannot handle.
-            val isDrmError = message.startsWith("DRM_ERROR:")
+            // The message is now a PlayerErrorEnvelope JSON string
+            // (see PlayerErrorEnvelope.kt) — the DRM prefix lives in
+            // its "display" field, not at the start of the string.
+            val display = PlayerErrorEnvelope.decode(message)
+                ?.optString("display", message) ?: message
+            val isDrmError = display.startsWith("DRM_ERROR:")
             reportError(isDrmError)
-            outer?.onError(message)
+            // Enrich the envelope with the authoritative engine, the
+            // consecutive-error count and the engine-switch history,
+            // then forward it (TvPlayerView passes it opaquely to JS).
+            val enriched = PlayerErrorEnvelope.enrich(
+                message,
+                mapOf(
+                    "engine" to currentEngine.name.lowercase(),
+                    "consecutiveErrors" to consecutiveErrorCount,
+                    "switches" to engineSwitchHistory.toList(),
+                ),
+            )
+            outer?.onError(enriched)
         }
 
         override fun onPlayingChanged(isPlaying: Boolean) {

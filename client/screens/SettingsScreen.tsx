@@ -45,6 +45,7 @@ import {
   UpdateInfo,
 } from "@/utils/updateChecker";
 import * as FileSystemLegacy from "expo-file-system/legacy";
+import { reportFeatureError } from "@/lib/errorReporter";
 
 type SettingsNavigationProp = NativeStackNavigationProp<RootStackParamList>;
 
@@ -515,6 +516,9 @@ export default function SettingsScreen({
       // Clean up the APK after successful install launch
       await clearDownloadedApk();
     } catch (error) {
+      // The update checker already filed check/download/prepare
+      // failures; this catch is the install-intent failure itself.
+      reportFeatureError("update", "install", error);
       console.error("Error installing update:", error);
       setUpdateError("Failed to install update");
     } finally {
@@ -712,7 +716,6 @@ export default function SettingsScreen({
                 showChevron
               />
             </View>
-
           </View>
 
           {/* ── Right column (or continuation on single column) ─────── */}
@@ -1751,8 +1754,6 @@ export default function SettingsScreen({
           </View>
         </Pressable>
       </Modal>
-
-
 
       <Modal
         visible={showUpdateModal && !isFdroid}

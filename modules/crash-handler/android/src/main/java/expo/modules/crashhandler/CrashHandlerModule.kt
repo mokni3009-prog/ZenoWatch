@@ -67,6 +67,47 @@ class CrashHandlerModule : Module() {
         promise.resolve(emptyList<Map<String, String>>())
       }
     }
+
+    // ── Durable error-report queue (v1.0.1) ─────────────────────────────
+    // Synchronous file queue in <filesDir>/zenowatch-reports/pending/:
+    // every report is on disk in the same instant the error happens,
+    // so a crash right afterwards cannot lose it. JS flushes it with
+    // getPendingReports()/deletePendingReport() (see ReportQueue.kt).
+
+    /** Synchronously append a worker-schema report JSON. True = on disk. */
+    Function("queueReport") { reportJson: String ->
+      try {
+        val app = appContext.reactContext?.applicationContext ?: return@Function false
+        ReportQueue.enqueue(app, reportJson)
+      } catch (_: Exception) {
+        false
+      }
+    }
+
+    /** Session id for this app launch (one per process, shared native+JS). */
+    Function("getSessionId") { ReportQueue.sessionId }
+
+    /** All pending queued reports, oldest first (id + content). */
+    AsyncFunction("getPendingReports") { promise: Promise ->
+      try {
+        val app = appContext.reactContext?.applicationContext
+          ?: return@AsyncFunction promise.resolve(emptyList<Map<String, String>>())
+        promise.resolve(ReportQueue.pendingReports(app))
+      } catch (_: Exception) {
+        promise.resolve(emptyList<Map<String, String>>())
+      }
+    }
+
+    /** Delete one pending report after the server accepted it. */
+    AsyncFunction("deletePendingReport") { id: String, promise: Promise ->
+      try {
+        val app = appContext.reactContext?.applicationContext
+          ?: return@AsyncFunction promise.resolve(false)
+        promise.resolve(ReportQueue.deleteReport(app, id))
+      } catch (_: Exception) {
+        promise.resolve(false)
+      }
+    }
   }
 
   private fun installHandler() {
@@ -80,7 +121,25 @@ class CrashHandlerModule : Module() {
     val previousHandler = Thread.getDefaultUncaughtExceptionHandler()
     Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
       try {
-        writeStackTrace(app, thread, throwable)
+        val crashFile = writeStackTrace(app, thread, throwable)
+        // Best effort: send the crash synchronously while the process
+        // is dying (short timeouts, Zeno Player pattern). When the
+        // server accepts it, delete the file so the JS side does not
+        // send it a second time on the next launch. When the send
+        // fails (offline, timeout, unclean payload), the file stays
+        // and the JS reporter queues it from getPendingCrashes().
+        try {
+          if (crashFile != null &&
+            CrashReportSender.trySendCrashFile(app, ReportQueue.sessionId, crashFile)
+          ) {
+            try {
+              crashFile.delete()
+            } catch (_: Exception) {
+            }
+          }
+        } catch (_: Throwable) {
+          // Send failure must never shadow the original crash.
+        }
       } catch (_: Throwable) {
         // Best-effort — never shadow the original crash.
       }
@@ -107,7 +166,7 @@ class CrashHandlerModule : Module() {
     app: android.content.Context,
     thread: Thread,
     t: Throwable,
-  ) {
+  ): File? {
     val dir = crashDir(app)
     if (!dir.exists()) dir.mkdirs()
 
@@ -134,7 +193,12 @@ class CrashHandlerModule : Module() {
       t.printStackTrace(pw)
     }
 
-    crashFile.writeText(sw.toString())
+    return try {
+      crashFile.writeText(sw.toString())
+      crashFile
+    } catch (_: Exception) {
+      null
+    }
   }
 
   /** Reads every crash file in <cacheDir>/zenowatch-crashes/, returns its

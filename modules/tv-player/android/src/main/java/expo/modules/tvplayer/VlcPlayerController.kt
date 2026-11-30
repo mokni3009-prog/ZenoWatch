@@ -133,7 +133,21 @@ class VlcPlayerController(
             // Prefix with DRM_ERROR so the JS layer can detect this as a DRM-specific
             // failure and suppress the "Switch to VLC?" fallback dialog (VLC cannot
             // play DRM content regardless of the error count).
-            callbacks?.onError("DRM_ERROR: DRM content ($drmType) cannot be played with VLC. Switch to ExoPlayer in settings.")
+            callbacks?.onError(
+                PlayerErrorEnvelope.encode(
+                    "DRM_ERROR: DRM content ($drmType) cannot be played with VLC. Switch to ExoPlayer in settings.",
+                    mapOf(
+                        "engine" to "vlc",
+                        "code" to "DRM_UNSUPPORTED",
+                        "codeName" to "DRM_UNSUPPORTED",
+                        "mime" to PlayerErrorEnvelope.mimeFromUrl(url),
+                        "positionMs" to 0L,
+                        "durationMs" to 0L,
+                        "isPlaying" to false,
+                        "streamType" to "live",
+                    ),
+                ),
+            )
             return
         }
 
@@ -161,11 +175,41 @@ class VlcPlayerController(
             Log.d(TAG, "LibVLC initialized successfully")
         } catch (e: UnsatisfiedLinkError) {
             Log.e(TAG, "Failed to load LibVLC native libraries: ${e.message}", e)
-            callbacks?.onError("VLC initialization failed: native libraries not loaded. ${e.message}")
+            callbacks?.onError(
+                PlayerErrorEnvelope.encode(
+                    "VLC initialization failed: native libraries not loaded. ${e.message}",
+                    mapOf(
+                        "engine" to "vlc",
+                        "code" to "INIT_NATIVE_LIBS",
+                        "codeName" to "INIT_NATIVE_LIBS",
+                        "exception" to e.javaClass.simpleName,
+                        "mime" to PlayerErrorEnvelope.mimeFromUrl(currentUrl),
+                        "positionMs" to 0L,
+                        "durationMs" to 0L,
+                        "isPlaying" to false,
+                        "streamType" to "live",
+                    ),
+                ),
+            )
             return
         } catch (e: Exception) {
             Log.e(TAG, "Failed to initialize LibVLC: ${e.message}", e)
-            callbacks?.onError("VLC initialization failed: ${e.message}")
+            callbacks?.onError(
+                PlayerErrorEnvelope.encode(
+                    "VLC initialization failed: ${e.message}",
+                    mapOf(
+                        "engine" to "vlc",
+                        "code" to "INIT_FAILED",
+                        "codeName" to "INIT_FAILED",
+                        "exception" to e.javaClass.simpleName,
+                        "mime" to PlayerErrorEnvelope.mimeFromUrl(currentUrl),
+                        "positionMs" to 0L,
+                        "durationMs" to 0L,
+                        "isPlaying" to false,
+                        "streamType" to "live",
+                    ),
+                ),
+            )
             return
         }
 
@@ -215,7 +259,21 @@ class VlcPlayerController(
                         // Provide a more actionable error message. If the stream requires
                         // DRM this path is not reached (the DRM check at the top of load()
                         // fires first), so this is a genuine VLC playback failure.
-                        callbacks?.onError("VLC playback error — stream may be incompatible with VLC. Try switching to ExoPlayer.")
+                        callbacks?.onError(
+                            PlayerErrorEnvelope.encode(
+                                "VLC playback error — stream may be incompatible with VLC. Try switching to ExoPlayer.",
+                                mapOf(
+                                    "engine" to "vlc",
+                                    "code" to "PLAYBACK_ERROR",
+                                    "codeName" to "ENCOUNTERED_ERROR",
+                                    "mime" to PlayerErrorEnvelope.mimeFromUrl(currentUrl),
+                                    "positionMs" to getCurrentPosition(),
+                                    "durationMs" to getDuration(),
+                                    "isPlaying" to isPlaying(),
+                                    "streamType" to PlayerErrorEnvelope.streamTypeFromDuration(getDuration()),
+                                ),
+                            ),
+                        )
                     }
                     org.videolan.libvlc.MediaPlayer.Event.Buffering -> {
                         val buffering = event.getBuffering()

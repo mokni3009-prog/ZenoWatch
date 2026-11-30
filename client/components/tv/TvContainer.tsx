@@ -59,16 +59,21 @@ export function TvContainer() {
 
   return (
     <View style={[styles.root, { backgroundColor: theme.backgroundRoot }]}>
-      <StatusBar hidden={Platform.isTV} barStyle="light-content" />
+      {/* Global display policy: the status bar stays hidden on every screen,
+          including TV mode on a phone/tablet — never re-show it here. */}
+      <StatusBar hidden barStyle="light-content" />
 
-      {/* Top navigation — its own focus row. Left/right moves between tabs;
-          down crosses into the content area. */}
-      <TvTopNav
-        activeTab={activeTab}
-        onSelectTab={handleSelectTab}
-        brandTitle="Zeno Watch"
-        theme={theme}
-      />
+      {/* Top navigation — hidden on Home: the home menu is the navigation
+          (exactly as in the reference mockup, which has no top bar); it
+          reappears on every other tab. */}
+      {activeTab !== "Home" && (
+        <TvTopNav
+          activeTab={activeTab}
+          onSelectTab={handleSelectTab}
+          brandTitle="Zeno Watch"
+          theme={theme}
+        />
+      )}
 
       {/* Active Tab Screen Content */}
       <View

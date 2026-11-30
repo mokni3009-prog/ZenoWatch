@@ -8,6 +8,7 @@ import React, {
 } from "react";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { AppState } from "react-native";
+import { reportFeatureError } from "@/lib/errorReporter";
 import { Colors } from "@/constants/theme";
 import {
   getDynamicPalette,
@@ -70,10 +71,13 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
       }
       const savedSeed = await AsyncStorage.getItem(SEED_STORAGE_KEY);
       if (savedSeed && /^#?[0-9a-f]{6}$/i.test(savedSeed)) {
-        setSeedColorState(savedSeed.startsWith("#") ? savedSeed : `#${savedSeed}`);
+        setSeedColorState(
+          savedSeed.startsWith("#") ? savedSeed : `#${savedSeed}`,
+        );
       }
     } catch (error) {
       console.error("Error loading theme:", error);
+      reportFeatureError("settings", "load-theme", error);
     } finally {
       setIsLoaded(true);
     }
@@ -113,6 +117,7 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
       setThemeModeState(mode);
     } catch (error) {
       console.error("Error saving theme:", error);
+      reportFeatureError("settings", "save-theme", error, { setting: "mode" });
     }
   };
 
@@ -122,6 +127,9 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
       setDynamicColorsState(enabled);
     } catch (error) {
       console.error("Error saving dynamic colors:", error);
+      reportFeatureError("settings", "save-theme", error, {
+        setting: "dynamic",
+      });
     }
   };
 
@@ -137,6 +145,7 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
       clearDynamicPaletteCache();
     } catch (error) {
       console.error("Error saving seed color:", error);
+      reportFeatureError("settings", "save-theme", error, { setting: "seed" });
     }
   };
 

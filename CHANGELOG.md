@@ -5,6 +5,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioning: [S
 
 ---
 
+## [1.0.1] — 2026-11-30
+
+### Added
+- **Crash and error reporting to the Zeno server** — crashes (JVM uncaught + JS + React) and playback errors are sent to the family crash reporter, with a durable local file queue (no report is ever lost), a global error catcher running from app launch to close, and per-feature reports (`zenowatch-<area>-<action>`) covering playlists, profiles, playback, search, favorites, settings, in-app update, storage, and navigation. Every report carries timestamp, session id, feature tag, error details, and player info where applicable. Strict privacy scrubbing before saving and before sending — no user data ever leaves the device in a report.
+- **New home screen** — dark navy menu with the neon gold→cyan «Zeno Watch» logo, big Live tile, Movies / Series / Account / Change Playlist / Settings / Reload / EXIT, playlist expiry line, and a dynamic version number. Replaces the previous home screen.
+- **ExoPlayer fixes for «Source error»** — full-URL MIME detection (`output=m3u8` → HLS, `output=ts` → TS, `get.php` as IPTV signal), content sniffing before building (HLS `#EXTM3U` vs TS sync byte), HLS retry widened to parse errors (3001/3003), Chrome 124 User-Agent with the channel UA as an extra header only, read timeout 15s → 30s, and a retry policy for IO errors. The error message now always carries `[errorCodeName (errorCode)]`.
+
+### Changed
+- **Whole app is now force landscape + force full screen** — every screen runs in landscape with immersive fullscreen (system bars hidden), enforced at the manifest, at runtime startup, and on navigation changes. The player rotate button was removed (its only function was portrait).
+
 ## [1.0.0] — 2026-11-30
 
 ### Added

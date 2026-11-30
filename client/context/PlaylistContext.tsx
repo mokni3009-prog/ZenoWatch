@@ -13,6 +13,34 @@ import { Channel, Playlist } from "@/types/playlist";
 import * as storage from "@/lib/storage";
 import { parsePlaylist, fetchAndParsePlaylist } from "@/lib/m3u-parser";
 import { syncFavourites } from "@/lib/tv-channel";
+import { reportFeatureError } from "@/lib/errorReporter";
+
+/**
+ * Fetch vs parse classification for playlist-load failures.
+ * Returns null for anything else (e.g. a storage failure, which
+ * storage.ts already filed) so one failure makes exactly one report.
+ */
+function classifyPlaylistLoadError(err: unknown): "fetch" | "parse" | null {
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  if (msg.startsWith("Could not fetch playlist")) return "fetch";
+  if (msg.startsWith("Failed to parse playlist")) return "parse";
+  return null;
+}
+
+function reportPlaylistLoadError(err: unknown, source: string): void {
+  const action = classifyPlaylistLoadError(err);
+  if (!action) return;
+  reportFeatureError("playlist", action, err, { source });
+}
+
+function reportEmptyPlaylist(source: string): void {
+  reportFeatureError(
+    "playlist",
+    "empty",
+    new Error("Playlist loaded with zero channels"),
+    { source },
+  );
+}
 
 interface PlaylistContextType {
   playlist: Playlist | null;
@@ -154,10 +182,14 @@ export function PlaylistProvider({ children }: { children: ReactNode }) {
       newPlaylist.id = currentPlaylistInfo.id;
       await storage.savePlaylist(newPlaylist, "m3u");
       setPlaylist(newPlaylist);
+      if (newPlaylist.channels.length === 0) {
+        reportEmptyPlaylist("auto-refresh");
+      }
       const updatedPlaylists = await storage.getPlaylistList();
       setPlaylists(updatedPlaylists);
       lastRefreshTimeRef.current = Date.now();
     } catch (err) {
+      reportPlaylistLoadError(err, "auto-refresh");
       console.warn("Auto-refresh failed:", err);
     }
   }, [activePlaylistId, playlists, isLoadingPlaylist]);
@@ -265,6 +297,7 @@ export function PlaylistProvider({ children }: { children: ReactNode }) {
         }
       }
     } catch (err) {
+      reportFeatureError("storage", "load-initial", err);
       console.error("Error loading initial data:", err);
       setError("Failed to load saved data");
     } finally {
@@ -279,10 +312,14 @@ export function PlaylistProvider({ children }: { children: ReactNode }) {
       const newPlaylist = await fetchAndParsePlaylist(url, name);
       await storage.savePlaylist(newPlaylist, "m3u");
       setPlaylist(newPlaylist);
+      if (newPlaylist.channels.length === 0) {
+        reportEmptyPlaylist("url");
+      }
       setActivePlaylistId(newPlaylist.id);
       const updatedPlaylists = await storage.getPlaylistList();
       setPlaylists(updatedPlaylists);
     } catch (err: any) {
+      reportPlaylistLoadError(err, "url");
       setError(err.message || "Failed to load playlist");
       throw err;
     } finally {
@@ -297,10 +334,14 @@ export function PlaylistProvider({ children }: { children: ReactNode }) {
       const newPlaylist = parsePlaylist(content, name);
       await storage.savePlaylist(newPlaylist, "m3u");
       setPlaylist(newPlaylist);
+      if (newPlaylist.channels.length === 0) {
+        reportEmptyPlaylist("file");
+      }
       setActivePlaylistId(newPlaylist.id);
       const updatedPlaylists = await storage.getPlaylistList();
       setPlaylists(updatedPlaylists);
     } catch (err: any) {
+      reportPlaylistLoadError(err, "file");
       setError(err.message || "Failed to parse playlist");
       throw err;
     } finally {
@@ -353,6 +394,9 @@ export function PlaylistProvider({ children }: { children: ReactNode }) {
       const updatedPlaylists = await storage.getPlaylistList();
       setPlaylists(updatedPlaylists);
     } catch (err: any) {
+      // Fetch/parse failures are filed here; a storage failure inside
+      // (savePlaylist) was already filed by storage.ts.
+      reportPlaylistLoadError(err, "update");
       setError(err.message || "Failed to update playlist");
       throw err;
     } finally {
@@ -361,35 +405,50 @@ export function PlaylistProvider({ children }: { children: ReactNode }) {
   };
 
   const deletePlaylistFn = async (playlistId: string) => {
-    await storage.deletePlaylist(playlistId);
-    const updatedPlaylists = await storage.getPlaylistList();
-    setPlaylists(updatedPlaylists);
+    try {
+      await storage.deletePlaylist(playlistId);
+      const updatedPlaylists = await storage.getPlaylistList();
+      setPlaylists(updatedPlaylists);
 
-    if (activePlaylistId === playlistId) {
-      if (updatedPlaylists.length > 0) {
-        await switchPlaylist(updatedPlaylists[0].id);
-      } else {
-        setPlaylist(null);
-        setActivePlaylistId(null);
+      if (activePlaylistId === playlistId) {
+        if (updatedPlaylists.length > 0) {
+          await switchPlaylist(updatedPlaylists[0].id);
+        } else {
+          setPlaylist(null);
+          setActivePlaylistId(null);
+        }
       }
+    } catch (err) {
+      // Storage already filed the failure; keep the UI state as-is.
+      console.error("Error deleting playlist:", err);
     }
   };
 
   const toggleFavorite = async (channelId: string) => {
-    const newFavorites = await storage.toggleFavorite(channelId);
-    setFavorites(newFavorites);
-    // Sync the updated favourites list to the Android TV launcher channel
-    const favChannels = newFavorites
-      .map((id) => channelIndexMap.get(id))
-      .filter((ch): ch is Channel => ch !== undefined)
-      .map((ch) => ({ id: ch.id, name: ch.name, logo: ch.logo }));
-    syncFavourites(favChannels);
+    try {
+      const newFavorites = await storage.toggleFavorite(channelId);
+      setFavorites(newFavorites);
+      // Sync the updated favourites list to the Android TV launcher channel
+      const favChannels = newFavorites
+        .map((id) => channelIndexMap.get(id))
+        .filter((ch): ch is Channel => ch !== undefined)
+        .map((ch) => ({ id: ch.id, name: ch.name, logo: ch.logo }));
+      syncFavourites(favChannels);
+    } catch (err) {
+      // Storage already filed the failure; keep the UI state as-is.
+      console.error("Error toggling favorite:", err);
+    }
   };
 
   const toggleFavoriteCategory = async (category: string) => {
-    const newFavoriteCategories =
-      await storage.toggleFavoriteCategory(category);
-    setFavoriteCategories(newFavoriteCategories);
+    try {
+      const newFavoriteCategories =
+        await storage.toggleFavoriteCategory(category);
+      setFavoriteCategories(newFavoriteCategories);
+    } catch (err) {
+      // Storage already filed the failure; keep the UI state as-is.
+      console.error("Error toggling favorite category:", err);
+    }
   };
 
   const isCategoryFavorite = useCallback(
@@ -400,35 +459,56 @@ export function PlaylistProvider({ children }: { children: ReactNode }) {
   );
 
   const addToRecent = async (channelId: string) => {
-    await storage.addRecentChannel(channelId);
-    await storage.setLastPlayedChannel(channelId);
-    const recent = await storage.getRecentChannels();
-    setRecentChannels(recent);
+    try {
+      await storage.addRecentChannel(channelId);
+      await storage.setLastPlayedChannel(channelId);
+      const recent = await storage.getRecentChannels();
+      setRecentChannels(recent);
+    } catch (err) {
+      // Storage already filed the failure; recents are non-critical.
+      console.error("Error adding recent channel:", err);
+    }
   };
 
   const updateSettings = async (newSettings: Partial<storage.AppSettings>) => {
-    const updated = { ...settings, ...newSettings };
-    await storage.saveSettings(updated);
-    setSettings(updated);
+    try {
+      const updated = { ...settings, ...newSettings };
+      await storage.saveSettings(updated);
+      setSettings(updated);
+    } catch (err) {
+      // Storage already filed the failure; keep the old settings.
+      console.error("Error saving settings:", err);
+    }
   };
 
   const clearPlaylist = async () => {
-    if (activePlaylistId) {
-      await storage.deletePlaylist(activePlaylistId);
-      const updatedPlaylists = await storage.getPlaylistList();
-      setPlaylists(updatedPlaylists);
+    try {
+      if (activePlaylistId) {
+        await storage.deletePlaylist(activePlaylistId);
+        const updatedPlaylists = await storage.getPlaylistList();
+        setPlaylists(updatedPlaylists);
 
-      if (updatedPlaylists.length > 0) {
-        await switchPlaylist(updatedPlaylists[0].id);
-      } else {
-        setPlaylist(null);
-        setActivePlaylistId(null);
+        if (updatedPlaylists.length > 0) {
+          await switchPlaylist(updatedPlaylists[0].id);
+        } else {
+          setPlaylist(null);
+          setActivePlaylistId(null);
+        }
       }
+    } catch (err) {
+      // Storage already filed the failure.
+      console.error("Error clearing playlist:", err);
     }
   };
 
   const clearAllData = async () => {
-    await storage.clearAllData();
+    try {
+      await storage.clearAllData();
+    } catch (err) {
+      // Storage already filed the failure; still reset the UI state
+      // below so the user is not left looking at stale data.
+      console.error("Error clearing all data:", err);
+    }
     setPlaylist(null);
     setPlaylists([]);
     setActivePlaylistId(null);
@@ -457,9 +537,13 @@ export function PlaylistProvider({ children }: { children: ReactNode }) {
       newPlaylist.id = currentPlaylistInfo.id;
       await storage.savePlaylist(newPlaylist, "m3u");
       setPlaylist(newPlaylist);
+      if (newPlaylist.channels.length === 0) {
+        reportEmptyPlaylist("refresh");
+      }
       const updatedPlaylists = await storage.getPlaylistList();
       setPlaylists(updatedPlaylists);
     } catch (err: any) {
+      reportPlaylistLoadError(err, "refresh");
       setError(err.message || "Failed to refresh playlist");
     } finally {
       setIsLoadingPlaylist(false);
@@ -494,14 +578,19 @@ export function PlaylistProvider({ children }: { children: ReactNode }) {
 
   const searchChannels = useCallback(
     (query: string): Channel[] => {
-      if (!playlist || !query.trim()) return [];
-      const lowerQuery = query.toLowerCase().trim();
-      return channelSearchIndex
-        .filter(
-          ({ name, group }) =>
-            name.includes(lowerQuery) || group.includes(lowerQuery),
-        )
-        .map(({ channel }) => channel);
+      try {
+        if (!playlist || !query.trim()) return [];
+        const lowerQuery = query.toLowerCase().trim();
+        return channelSearchIndex
+          .filter(
+            ({ name, group }) =>
+              name.includes(lowerQuery) || group.includes(lowerQuery),
+          )
+          .map(({ channel }) => channel);
+      } catch (err) {
+        reportFeatureError("search", "query", err);
+        return [];
+      }
     },
     [playlist, channelSearchIndex],
   );

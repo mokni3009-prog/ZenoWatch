@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect } from "react";
-import { StyleSheet, View, ActivityIndicator, Platform } from "react-native";
+import { StyleSheet, View, ActivityIndicator } from "react-native";
 import {
   NavigationContainer,
   DarkTheme,
@@ -12,8 +12,6 @@ import { KeyboardProvider } from "react-native-keyboard-controller";
 import { SafeAreaProvider } from "react-native-safe-area-context";
 import { StatusBar } from "expo-status-bar";
 import * as SplashScreen from "expo-splash-screen";
-import * as ScreenOrientation from "expo-screen-orientation";
-import * as Device from "expo-device";
 import {
   useFonts,
   Rubik_400Regular,
@@ -30,11 +28,12 @@ import { PlaylistProvider } from "@/context/PlaylistContext";
 import { ThemeProvider, useThemeContext } from "@/context/ThemeContext";
 import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { LogCapture } from "@/components/LogCapture";
+import { reportCrash } from "@/lib/errorReporter";
 import { Colors } from "@/constants/theme";
 import {
-  isManualOrientationLockActive,
-  setManualOrientationLock,
-} from "@/lib/orientation";
+  initGlobalDisplayPolicy,
+  reapplyGlobalFullscreen,
+} from "@/hooks/useGlobalDisplayPolicy";
 import { RootStackParamList } from "@/navigation/RootStackNavigator";
 
 // Deep link config — handles zenowatch://play?channelId=<id> from the
@@ -64,41 +63,15 @@ function AppContent() {
   const { isDark, theme } = useThemeContext();
   const navigationRef = useNavigationContainerRef<RootStackParamList>();
 
-  // Orientation policy: TV stays landscape, player screens rotate freely so
-  // video can be watched in landscape, every other screen is portrait-locked —
-  // so backing out of the player returns the app to portrait.
-  const configureOrientation = useCallback(async () => {
-    try {
-      const isTV = Platform.isTV || Device.deviceType === Device.DeviceType.TV;
-
-      if (isTV) {
-        await ScreenOrientation.lockAsync(
-          ScreenOrientation.OrientationLock.LANDSCAPE,
-        );
-        return;
-      }
-
-      const state = navigationRef.getRootState();
-      const routeName = state?.routes[state.index]?.name;
-      const isPlayerRoute =
-        routeName === "Player" || routeName === "NetworkPlayer";
-
-      if (isPlayerRoute) {
-        // A manual lock from the in-player rotate button wins — switching
-        // channels must not silently drop it.
-        if (!isManualOrientationLockActive()) {
-          await ScreenOrientation.unlockAsync();
-        }
-      } else {
-        setManualOrientationLock(false);
-        await ScreenOrientation.lockAsync(
-          ScreenOrientation.OrientationLock.PORTRAIT_UP,
-        );
-      }
-    } catch (error) {
-      console.log("Orientation lock not supported:", error);
-    }
-  }, [navigationRef]);
+  // Global display policy (coach decision): the whole app is forced
+  // landscape + forced immersive full screen on every screen — see
+  // useGlobalDisplayPolicy.ts. The policy is started in App (before the
+  // first screen mounts); a navigation state change only re-hides the
+  // system bars, it never re-locks orientation, so the player hook's and
+  // the main UI's own locks are never fought.
+  const handleNavigationStateChange = useCallback(() => {
+    reapplyGlobalFullscreen();
+  }, []);
 
   const navigationTheme = isDark
     ? {
@@ -130,17 +103,16 @@ function AppContent() {
     >
       <KeyboardProvider>
         <PlaylistProvider>
-            <NavigationContainer
-              ref={navigationRef}
-              theme={navigationTheme}
-              linking={linking}
-              onReady={configureOrientation}
-              onStateChange={configureOrientation}
-            >
-              <RootStackNavigator />
-            </NavigationContainer>
+          <NavigationContainer
+            ref={navigationRef}
+            theme={navigationTheme}
+            linking={linking}
+            onStateChange={handleNavigationStateChange}
+          >
+            <RootStackNavigator />
+          </NavigationContainer>
         </PlaylistProvider>
-        <StatusBar style={isDark ? "light" : "dark"} />
+        <StatusBar style={isDark ? "light" : "dark"} hidden />
       </KeyboardProvider>
     </GestureHandlerRootView>
   );
@@ -153,6 +125,13 @@ export default function App() {
     Rubik_600SemiBold,
     Rubik_700Bold,
   });
+
+  // App-wide forced landscape + immersive full screen, from the very first
+  // render — before fonts load and before the first screen (Setup included)
+  // appears. See useGlobalDisplayPolicy.ts.
+  useEffect(() => {
+    initGlobalDisplayPolicy();
+  }, []);
 
   useEffect(() => {
     if (fontsLoaded || fontError) {
@@ -169,7 +148,18 @@ export default function App() {
   }
 
   return (
-    <ErrorBoundary>
+    <ErrorBoundary
+      onError={(error, componentStack) =>
+        // Render error caught by the boundary (does not reach the
+        // global handler): file it as a crash report, source "react".
+        // No UI change — the fallback screen is untouched.
+        reportCrash({
+          message: `${error?.name ?? "Error"}: ${error?.message ?? ""}`,
+          stacktrace: `${error?.stack ?? ""}\nComponent stack:${componentStack}`,
+          source: "react",
+        })
+      }
+    >
       <QueryClientProvider client={queryClient}>
         <SafeAreaProvider>
           <ThemeProvider>

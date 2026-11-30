@@ -26,6 +26,7 @@ import { usePlaylist } from "@/context/PlaylistContext";
 import { useOrientation } from "@/hooks/useOrientation";
 import { Spacing, BorderRadius } from "@/constants/theme";
 import { RootStackParamList } from "@/navigation/RootStackNavigator";
+import { reportFeatureError } from "@/lib/errorReporter";
 
 type SetupRouteProp = RouteProp<RootStackParamList, "Setup">;
 type SetupNavigationProp = NativeStackNavigationProp<
@@ -171,6 +172,17 @@ export default function SetupScreen() {
         });
       }
     } catch (err: any) {
+      // Parse/storage failures from loadPlaylistFromFile were already
+      // filed by PlaylistContext/storage; this catch is the file
+      // picker/read failure itself (message is scrubbed by the
+      // reporter — file names/paths never leave the device).
+      const msg = err?.message ?? "";
+      if (
+        !msg.startsWith("Failed to parse playlist") &&
+        !msg.includes("Device storage is full")
+      ) {
+        reportFeatureError("playlist", "import-file", err);
+      }
       setError(err.message || "Failed to load file");
       if (!isTVDevice)
         Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
@@ -336,58 +348,58 @@ export default function SetupScreen() {
                 />
               </View>
 
-                <>
-                  <ThemedText
-                    type={isTVDevice ? "h3" : "h4"}
+              <>
+                <ThemedText
+                  type={isTVDevice ? "h3" : "h4"}
+                  style={[
+                    styles.sectionTitle,
+                    isCompact && styles.sectionTitleCompact,
+                  ]}
+                >
+                  Enter Playlist URL
+                </ThemedText>
+                <View
+                  style={[
+                    styles.inputContainer,
+                    {
+                      backgroundColor: theme.backgroundDefault,
+                      borderColor: urlFocused
+                        ? theme.primary
+                        : theme.backgroundSecondary,
+                    },
+                    isCompact && styles.inputContainerCompact,
+                    isTVDevice && styles.inputContainerTv,
+                  ]}
+                >
+                  <Ionicons
+                    name="link"
+                    size={isTVDevice ? 22 : 18}
+                    color={urlFocused ? theme.primary : theme.textSecondary}
+                    style={styles.inputIcon}
+                  />
+                  <TextInput
+                    value={url}
+                    onChangeText={setUrl}
+                    onFocus={() => setUrlFocused(true)}
+                    onBlur={() => setUrlFocused(false)}
+                    placeholder="https://example.com/playlist"
+                    placeholderTextColor={theme.textSecondary}
                     style={[
-                      styles.sectionTitle,
-                      isCompact && styles.sectionTitleCompact,
+                      styles.input,
+                      { color: theme.text },
+                      isTVDevice && styles.inputTv,
                     ]}
-                  >
-                    Enter Playlist URL
-                  </ThemedText>
-                  <View
-                    style={[
-                      styles.inputContainer,
-                      {
-                        backgroundColor: theme.backgroundDefault,
-                        borderColor: urlFocused
-                          ? theme.primary
-                          : theme.backgroundSecondary,
-                      },
-                      isCompact && styles.inputContainerCompact,
-                      isTVDevice && styles.inputContainerTv,
-                    ]}
-                  >
-                    <Ionicons
-                      name="link"
-                      size={isTVDevice ? 22 : 18}
-                      color={urlFocused ? theme.primary : theme.textSecondary}
-                      style={styles.inputIcon}
-                    />
-                    <TextInput
-                      value={url}
-                      onChangeText={setUrl}
-                      onFocus={() => setUrlFocused(true)}
-                      onBlur={() => setUrlFocused(false)}
-                      placeholder="https://example.com/playlist"
-                      placeholderTextColor={theme.textSecondary}
-                      style={[
-                        styles.input,
-                        { color: theme.text },
-                        isTVDevice && styles.inputTv,
-                      ]}
-                      autoCapitalize="none"
-                      autoCorrect={false}
-                      keyboardType="url"
-                      returnKeyType="done"
-                      onSubmitEditing={handleLoadFromUrl}
-                      editable={!isLoadingPlaylist}
-                      showSoftInputOnFocus={true}
-                      testID="url-input"
-                    />
-                  </View>
-                </>
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    keyboardType="url"
+                    returnKeyType="done"
+                    onSubmitEditing={handleLoadFromUrl}
+                    editable={!isLoadingPlaylist}
+                    showSoftInputOnFocus={true}
+                    testID="url-input"
+                  />
+                </View>
+              </>
 
               <Button
                 onPress={handleLoadFromUrl}

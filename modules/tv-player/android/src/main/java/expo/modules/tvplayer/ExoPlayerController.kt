@@ -4,6 +4,8 @@ import android.content.Context
 import android.graphics.SurfaceTexture
 import android.media.MediaDrm
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.util.Base64
 import android.util.Log
 import android.view.Surface
@@ -45,8 +47,38 @@ import java.util.concurrent.TimeUnit
 
 private val sharedOkHttpClient: OkHttpClient = OkHttpClient.Builder()
     .connectTimeout(15, TimeUnit.SECONDS)
-    .readTimeout(15, TimeUnit.SECONDS)
+    // 30s read timeout (was 15s): matches the native fetchPlaylist client
+    // (TvPlayerModule) — a slow first byte on a live stream must not fail
+    // the whole playback while the playlist fetch tolerates twice as long.
+    .readTimeout(30, TimeUnit.SECONDS)
     .build()
+
+/**
+ * Defensive retry policy for *playback-layer* loads only (manifests,
+ * segments, keys). Retries IO failures — timeouts (2008), TLS (2007),
+ * unspecified IO (2000), HTTP status (2004, incl. an intermittent 884 on
+ * the *stream* endpoint) and parse failures — twice with a short delay,
+ * then gives up so onPlayerError / the HLS fallback can take over.
+ *
+ * This deliberately does NOT touch the M3U playlist path: the 884
+ * rejection lives only in TvPlayerModule.fetchPlaylist and m3u-parser and
+ * stays rejected as before.
+ */
+@UnstableApi
+private class IptvLoadErrorHandlingPolicy : LoadErrorHandlingPolicy {
+    override fun getRetryDelayMsFor(
+        loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo,
+    ): Long {
+        // Only IO failures are retryable; anything else (e.g. a
+        // non-IOException from the renderer) must fail fast.
+        if (loadErrorInfo.error !is java.io.IOException) return C.TIME_UNSET
+        // errorCount counts failures so far (1 = first failure): allow 2 retries.
+        if (loadErrorInfo.errorCount > 2) return C.TIME_UNSET
+        return 1000L * loadErrorInfo.errorCount
+    }
+
+    override fun getMinimumLoadableRetryCount(dataType: Int): Int = 2
+}
 
 private const val DEFAULT_USER_AGENT =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
@@ -413,6 +445,18 @@ class ExoPlayerController(
     private var lastWidevineSecurityLevel: String? = null
     private var savedPosition: Long = 0L
     private var pendingHlsFallback = false
+    // MIME sniffed from the first bytes of the stream (null = not sniffed,
+    // or sniffing failed — buildPlayer() then falls back to URL detection).
+    private var sniffedMimeType: String? = null
+    // Monotonic generation: a sniff result posted to the main thread only
+    // builds the player when its generation still matches the latest load().
+    private var loadGeneration = 0
+    // play()/seekTo() issued while a sniff is still in flight (player not
+    // built yet) are replayed in buildPlayer() instead of being dropped —
+    // PlayerManager.switchEngine() calls load() then seekTo()/play().
+    private var pendingPlayAfterBuild = false
+    private var pendingSeekMs: Long? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     // Pending system-media metadata (channel title / now-playing / logo).
     // Applied as *playlist* metadata so the notification / lock screen /
@@ -456,7 +500,35 @@ class ExoPlayerController(
         currentDrmHeaders = drmHeaders
         currentDrmPssh = drmPssh
         currentAutoPlay = autoPlay
-        buildPlayer()
+        pendingPlayAfterBuild = false
+        pendingSeekMs = null
+        sniffedMimeType = null
+        loadGeneration++
+        val generation = loadGeneration
+        // Fast path: MIME confidently known from the URL (extension or
+        // output= query param), HLS fallback already decided, or a
+        // non-HTTP(S) URL — build immediately, zero added latency.
+        if (pendingHlsFallback || getStreamMimeType(url) != null || !isHttpUrl(url)) {
+            buildPlayer()
+            return
+        }
+        // Unknown format: sniff the first bytes on a background thread
+        // (never on the caller thread — load() may run on the main thread
+        // and a network call there would throw). Any sniff failure yields
+        // null and buildPlayer() falls back to the previous behaviour, so
+        // sniffing can delay a load by at most its short timeout, never
+        // break it. Stale results (newer load / release) are dropped by
+        // the generation check.
+        val sniffUrl = url
+        val sniffHeaders = headers
+        Thread {
+            val sniffed = sniffStreamMimeType(sniffUrl, sniffHeaders)
+            mainHandler.post {
+                if (generation != loadGeneration) return@post
+                sniffedMimeType = sniffed
+                buildPlayer()
+            }
+        }.apply { isDaemon = true; start() }
     }
 
     override fun setVideoSurfaceView(surfaceView: SurfaceView) {
@@ -498,17 +570,22 @@ class ExoPlayerController(
     }
 
     override fun play() {
-        exoPlayer?.play()
+        // Player may not exist yet while a content sniff is in flight —
+        // queue the play instead of dropping it (see pendingPlayAfterBuild).
+        val player = exoPlayer
+        if (player != null) player.play() else pendingPlayAfterBuild = true
         Log.d(TAG, "play() called")
     }
 
     override fun pause() {
-        exoPlayer?.pause()
+        val player = exoPlayer
+        if (player != null) player.pause() else pendingPlayAfterBuild = false
         Log.d(TAG, "pause() called")
     }
 
     override fun seekTo(positionMs: Long) {
-        exoPlayer?.seekTo(positionMs)
+        val player = exoPlayer
+        if (player != null) player.seekTo(positionMs) else pendingSeekMs = positionMs
     }
 
     override fun setVolume(volume: Float) {
@@ -599,6 +676,9 @@ class ExoPlayerController(
     fun releasePlayer(silent: Boolean = false) {
         if (released) return
         released = true
+        // Invalidate any content sniff still in flight so its posted
+        // buildPlayer() is dropped by the generation check in load().
+        loadGeneration++
         savedPosition = getCurrentPosition()
         exoPlayer?.let { player ->
             PlayerRegistry.unregisterPlayer()
@@ -624,25 +704,39 @@ class ExoPlayerController(
 
     private fun getStreamMimeType(url: String, forceHls: Boolean = false): String? {
         if (forceHls) return "application/x-mpegURL"
-        val lower = url.lowercase().split("?")[0]
+        val lower = url.lowercase()
+        // The format often lives in the query, not the path
+        // (e.g. get.php?user=..&pass=..&output=m3u8 / &output=ts). The old
+        // code stripped everything after '?' first, so these always
+        // returned null and the stream was built as progressive.
+        val query = lower.substringAfter("?", "")
+        val outputParam = query.split("&")
+            .firstOrNull { it.startsWith("output=") }
+            ?.substringAfter("=")
+        when (outputParam) {
+            "m3u8", "m3u" -> return "application/x-mpegURL"
+            "ts" -> return "video/mp2t"
+        }
+        // Extensions match on the path only (before '?').
+        val path = lower.substringBefore("?")
         return when {
-            lower.endsWith(".m3u8") || lower.endsWith(".m3u") -> "application/x-mpegURL"
-            lower.endsWith(".ts") -> "video/mp2t"
-            lower.endsWith(".mpd") -> "application/dash+xml"
-            lower.endsWith(".ism/") || lower.endsWith(".ismc") ||
-                lower.contains(".ism/manifest") -> "application/vnd.ms-sstr+xml"
-            lower.endsWith(".mp4") || lower.endsWith(".m4s") -> "video/mp4"
-            lower.endsWith(".aac") -> "audio/aac"
-            lower.endsWith(".mp3") -> "audio/mpeg"
-            lower.endsWith(".mkv") || lower.endsWith(".webm") -> "video/x-matroska"
-            lower.endsWith(".flv") -> "video/x-flv"
-            lower.endsWith(".mpg") || lower.endsWith(".mpeg") || lower.endsWith(".mpe") -> "video/mpeg"
-            lower.endsWith(".3gp") -> "video/3gpp"
-            lower.endsWith(".avi") -> "video/x-msvideo"
-            lower.endsWith(".wav") -> "audio/wav"
-            lower.endsWith(".ogg") || lower.endsWith(".oga") -> "audio/ogg"
-            lower.endsWith(".ac3") || lower.endsWith(".ec3") -> "audio/eac3"
-            lower.endsWith(".f4v") -> "video/x-flv"
+            path.endsWith(".m3u8") || path.endsWith(".m3u") -> "application/x-mpegURL"
+            path.endsWith(".ts") -> "video/mp2t"
+            path.endsWith(".mpd") -> "application/dash+xml"
+            path.endsWith(".ism/") || path.endsWith(".ismc") ||
+                path.contains(".ism/manifest") -> "application/vnd.ms-sstr+xml"
+            path.endsWith(".mp4") || path.endsWith(".m4s") -> "video/mp4"
+            path.endsWith(".aac") -> "audio/aac"
+            path.endsWith(".mp3") -> "audio/mpeg"
+            path.endsWith(".mkv") || path.endsWith(".webm") -> "video/x-matroska"
+            path.endsWith(".flv") -> "video/x-flv"
+            path.endsWith(".mpg") || path.endsWith(".mpeg") || path.endsWith(".mpe") -> "video/mpeg"
+            path.endsWith(".3gp") -> "video/3gpp"
+            path.endsWith(".avi") -> "video/x-msvideo"
+            path.endsWith(".wav") -> "audio/wav"
+            path.endsWith(".ogg") || path.endsWith(".oga") -> "audio/ogg"
+            path.endsWith(".ac3") || path.endsWith(".ec3") -> "audio/eac3"
+            path.endsWith(".f4v") -> "video/x-flv"
             lower.contains("/stream/") && lower.contains("channel") -> "video/mp2t"
             lower.contains("/play/") && lower.contains("stream") -> "video/mp2t"
             lower.contains("/live/") ||
@@ -651,7 +745,79 @@ class ExoPlayerController(
                 lower.contains("/hls/") ||
                 lower.contains("/dash/") ||
                 lower.contains("m3u8") -> "application/x-mpegURL"
+            // A bare get.php (no output= param) declares no format: return
+            // null so the content sniff / HLS fallback can decide from the
+            // actual bytes instead of guessing.
             else -> null
+        }
+    }
+
+    private fun isHttpUrl(url: String): Boolean {
+        val scheme = url.lowercase().substringBefore(":", "")
+        return scheme == "http" || scheme == "https"
+    }
+
+    /**
+     * Content sniffing (same pattern as Zeno TV v1.0.3): fetch the first
+     * bytes of the stream with the same OkHttp stack and decide HLS vs TS
+     * from the actual bytes, not the URL — like libVLC does. Only called
+     * when the URL gives no confident MIME.
+     *
+     * Fail-safe by design: short timeouts (3s connect / 3s read), at most
+     * 2048 bytes read, and ANY failure (timeout, HTTP error, unreadable
+     * body, unrecognized bytes) returns null so the caller falls back to
+     * the previous URL-based behaviour. Sniffing can delay a load by at
+     * most its timeout — it can never break playback.
+     */
+    private fun sniffStreamMimeType(url: String, headers: Map<String, String>): String? {
+        return try {
+            val sniffClient = sharedOkHttpClient.newBuilder()
+                .connectTimeout(3, TimeUnit.SECONDS)
+                .readTimeout(3, TimeUnit.SECONDS)
+                .build()
+            val requestBuilder = okhttp3.Request.Builder()
+                .url(url)
+                .header("User-Agent", DEFAULT_USER_AGENT)
+                .header("Range", "bytes=0-2047")
+            headers.filterKeys { it != "User-Agent" }
+                .forEach { (k, v) -> requestBuilder.addHeader(k, v) }
+            val response = sniffClient.newCall(requestBuilder.build()).execute()
+            response.use { resp ->
+                if (!resp.isSuccessful) {
+                    Log.d(TAG, "Sniff: HTTP ${resp.code} — no MIME sniffed")
+                    return null
+                }
+                val source = resp.body?.source() ?: return null
+                val head = ByteArray(2048)
+                var read = 0
+                while (read < head.size) {
+                    // okio read() returns Long (-1 at EOF).
+                    val n = source.read(head, read, head.size - read).toInt()
+                    if (n == -1) break
+                    read += n
+                }
+                if (read == 0) return null
+                val text = String(head, 0, minOf(read, 64), Charsets.UTF_8)
+                    .trimStart('\uFEFF')
+                when {
+                    text.startsWith("#EXTM3U") -> {
+                        Log.d(TAG, "Sniff: HLS manifest detected")
+                        "application/x-mpegURL"
+                    }
+                    head[0] == 0x47.toByte() &&
+                        (read < 189 || head[188] == 0x47.toByte()) -> {
+                        Log.d(TAG, "Sniff: MPEG-TS sync bytes detected")
+                        "video/mp2t"
+                    }
+                    else -> {
+                        Log.d(TAG, "Sniff: unrecognized head bytes — leaving MIME unset")
+                        null
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.d(TAG, "Sniff failed (${e.message}) — falling back to URL detection")
+            null
         }
     }
 
@@ -662,14 +828,19 @@ class ExoPlayerController(
         val okHttpClient = sharedOkHttpClient.newBuilder()
             .addInterceptor { chain ->
                 val req = chain.request().newBuilder()
-                // Use the custom User-Agent from EXTVLCOPT/stream_headers if
-                // provided; otherwise fall back to the default browser UA.
-                // Using addHeader for both resulted in duplicate User-Agent
-                // headers — servers that inspect the first UA (the default
-                // Chrome string) would reject streams that require a specific
-                // client UA (e.g. Jio TV's "oxoo" user-agent).
-                val effectiveUA = currentHeaders["User-Agent"] ?: DEFAULT_USER_AGENT
-                req.header("User-Agent", effectiveUA)
+                // Unified with VLC (VlcPlayerController hardcodes Chrome
+                // 124): the User-Agent is ALWAYS the Chrome 124 browser
+                // string. A channel-supplied UA (EXTVLCOPT / stream_headers)
+                // is sent only as an extra header, never as a replacement —
+                // replacing it wholesale made ExoPlayer fail on servers
+                // that reject an unknown/legacy client UA while VLC kept
+                // working. (This supersedes the old Jio TV "oxoo" lesson:
+                // a server that needs a specific UA can still read it from
+                // X-Channel-User-Agent; the primary UA stays Chrome.)
+                req.header("User-Agent", DEFAULT_USER_AGENT)
+                currentHeaders["User-Agent"]
+                    ?.takeIf { it != DEFAULT_USER_AGENT }
+                    ?.let { channelUa -> req.addHeader("X-Channel-User-Agent", channelUa) }
                 currentHeaders.filterKeys { it != "User-Agent" }
                     .forEach { (k, v) -> req.addHeader(k, v) }
                 chain.proceed(req.build())
@@ -744,6 +915,11 @@ class ExoPlayerController(
         }
 
         var mediaSourceFactory: MediaSource.Factory = DefaultMediaSourceFactory(dataSourceFactory)
+            // Defensive retries on stream-load IO failures (timeouts, TLS,
+            // HTTP status, parse) — 2 retries with a short delay. Playback
+            // layer only; the M3U playlist path and its 884 rejection are
+            // untouched (see IptvLoadErrorHandlingPolicy).
+            .setLoadErrorHandlingPolicy(IptvLoadErrorHandlingPolicy())
 
         if (drmSessionManager != null) {
             mediaSourceFactory = mediaSourceFactory
@@ -808,9 +984,19 @@ class ExoPlayerController(
         player.addListener(playerListener)
         player.addListener(subtitleListener)
 
+        // MIME resolution order: HLS fallback (after a failed attempt) >
+        // content sniff (first bytes — authoritative when the URL says
+        // nothing) > URL detection (extension / output= query param).
+        val resolvedMimeType = if (pendingHlsFallback) {
+            "application/x-mpegURL"
+        } else {
+            sniffedMimeType ?: getStreamMimeType(currentUrl)
+        }
+        Log.d(TAG, "Resolved MIME: $resolvedMimeType " +
+            "(sniffed=$sniffedMimeType, hlsFallback=$pendingHlsFallback)")
         val mediaItemBuilder = MediaItem.Builder()
             .setUri(Uri.parse(currentUrl))
-            .setMimeType(getStreamMimeType(currentUrl, forceHls = pendingHlsFallback))
+            .setMimeType(resolvedMimeType)
 
         val drmType = currentDrmType
         val drmHeaders = currentDrmHeaders
@@ -847,7 +1033,11 @@ class ExoPlayerController(
             player.seekTo(savedPosition)
         }
         player.prepare()
-        if (currentAutoPlay) player.playWhenReady = true
+        // A seekTo()/play() issued while a content sniff was in flight is
+        // replayed here (see pendingSeekMs / pendingPlayAfterBuild).
+        pendingSeekMs?.let { player.seekTo(it); pendingSeekMs = null }
+        if (currentAutoPlay || pendingPlayAfterBuild) player.playWhenReady = true
+        pendingPlayAfterBuild = false
 
         exoPlayer = player
         applyPendingMetadata(player)
@@ -959,17 +1149,31 @@ class ExoPlayerController(
             Log.e(TAG, "Playback error: ${error.errorCodeName} (${error.errorCode}) " +
                 "- ${error.message}")
 
-            if (!pendingHlsFallback &&
+            // HLS retry: the original trigger (IO_UNSPECIFIED only) could
+            // never fire on the actual failure — a mis-detected MIME makes
+            // the extractor fail with a PARSING error (3001/3003), not IO.
+            // Retry as HLS on parsing errors too when the MIME is unknown
+            // (or was forced to TS) and the URL looks like IPTV.
+            val isParsingError =
+                error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED ||
+                    error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED
+            val isIoUnspecified =
                 error.errorCode == PlaybackException.ERROR_CODE_IO_UNSPECIFIED
-            ) {
+            if (!pendingHlsFallback && (isIoUnspecified || isParsingError)) {
                 val mimeType = getStreamMimeType(currentUrl)
                 val looksLikeIptv = currentUrl.lowercase().let { url ->
                     url.contains("/live/") || url.contains("/stream/") ||
                         url.contains("/channel/") || url.contains("/hls/") ||
-                        url.contains("m3u8")
+                        url.contains("get.php") || url.contains("m3u8")
                 }
-                if (mimeType == null && looksLikeIptv) {
-                    Log.w(TAG, "Unrecognized IPTV stream format — retrying with HLS fallback")
+                // (a) unknown MIME + IPTV-looking URL, or (b) MIME was
+                // forced to TS but the bytes fail to parse as TS (e.g. a
+                // .ts / output=ts link serving an HLS manifest).
+                if ((mimeType == null && looksLikeIptv) ||
+                    (mimeType == "video/mp2t" && isParsingError)
+                ) {
+                    Log.w(TAG, "Unrecognized IPTV stream format " +
+                        "(${error.errorCodeName}) — retrying with HLS fallback")
                     pendingHlsFallback = true
                     load(
                         currentUrl,
@@ -1004,9 +1208,33 @@ class ExoPlayerController(
                     "DRM_ERROR: DRM session could not be opened (${error.errorCodeName})$levelSuffix"
                 PlaybackException.ERROR_CODE_DRM_DEVICE_REVOKED ->
                     "DRM_ERROR: Device has been revoked by the DRM system (${error.errorCodeName})$levelSuffix"
-                else -> error.message ?: "Unknown playback error (${error.errorCodeName})"
+                // Permanent diagnosis: the ExoPlayer code name rides in the
+                // display message itself, so "Source error" is never bare
+                // again (the structured envelope below carries it too).
+                else -> "${error.message ?: "Unknown playback error"} " +
+                    "[${error.errorCodeName} (${error.errorCode})]"
             }
-            callbacks?.onError(message)
+            // Single emission call: the display message and the retry /
+            // diagnostic logic above are untouched — the error is only
+            // wrapped in a structured envelope (engine, ExoPlayer code /
+            // codeName, MIME, position, stream type) so the JS reporter
+            // can file it with full player context. TvPlayerView forwards
+            // the string opaquely; JS parses it (see PlayerErrorEnvelope).
+            callbacks?.onError(
+                PlayerErrorEnvelope.encode(
+                    message,
+                    mapOf(
+                        "engine" to "exoplayer",
+                        "code" to error.errorCode,
+                        "codeName" to error.errorCodeName,
+                        "mime" to getStreamMimeType(currentUrl),
+                        "positionMs" to getCurrentPosition(),
+                        "durationMs" to getDuration(),
+                        "isPlaying" to isPlaying(),
+                        "streamType" to PlayerErrorEnvelope.streamTypeFromDuration(getDuration()),
+                    ),
+                ),
+            )
         }
 
         override fun onTracksChanged(tracks: androidx.media3.common.Tracks) {

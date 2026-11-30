@@ -1,6 +1,7 @@
 import * as Application from "expo-application";
 import * as FileSystemLegacy from "expo-file-system/legacy";
 import { Platform } from "react-native";
+import { reportFeatureError } from "@/lib/errorReporter";
 
 const GITHUB_RELEASES_URL =
   "https://api.github.com/repos/mokni3009-prog/ZenoWatch/releases/latest";
@@ -34,6 +35,11 @@ export async function checkForUpdate(): Promise<UpdateInfo | null> {
   try {
     const response = await fetch(GITHUB_RELEASES_URL);
     if (!response.ok) {
+      reportFeatureError(
+        "update",
+        "check",
+        new Error(`GitHub releases request failed: HTTP ${response.status}`),
+      );
       console.error("Failed to fetch latest release");
       return null;
     }
@@ -47,6 +53,11 @@ export async function checkForUpdate(): Promise<UpdateInfo | null> {
         asset.name.endsWith(".apk"),
       );
       if (!apkAsset) {
+        reportFeatureError(
+          "update",
+          "check",
+          new Error("No APK asset found in latest release"),
+        );
         console.error("No APK asset found in release");
         return null;
       }
@@ -70,6 +81,7 @@ export async function checkForUpdate(): Promise<UpdateInfo | null> {
       apkUrl: "",
     };
   } catch (error) {
+    reportFeatureError("update", "check", error);
     console.error("Error checking for update:", error);
     return null;
   }
@@ -101,8 +113,16 @@ export async function downloadApk(
     );
 
     const result = await downloadResumable.downloadAsync();
+    if (!result?.uri) {
+      reportFeatureError(
+        "update",
+        "download",
+        new Error("Download finished without a result"),
+      );
+    }
     return result?.uri || null;
   } catch (error) {
+    reportFeatureError("update", "download", error);
     console.error("Error downloading APK:", error);
     return null;
   }
@@ -124,14 +144,18 @@ export async function clearDownloadedApk(): Promise<void> {
       await FileSystemLegacy.deleteAsync(apkPath);
     }
   } catch (error) {
+    reportFeatureError("update", "cleanup", error);
     console.error("Error clearing downloaded APK:", error);
   }
 }
 
-export async function getApkContentUri(apkPath: string): Promise<string | null> {
+export async function getApkContentUri(
+  apkPath: string,
+): Promise<string | null> {
   try {
     return await FileSystemLegacy.getContentUriAsync(apkPath);
   } catch (error) {
+    reportFeatureError("update", "install-prepare", error);
     console.error("Error getting content URI:", error);
     return null;
   }

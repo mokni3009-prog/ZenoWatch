@@ -1,5 +1,19 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { Playlist, Channel } from "@/types/playlist";
+import { reportFeatureError } from "@/lib/errorReporter";
+
+/**
+ * File one storage failure. The message + context are scrubbed by the
+ * reporter before queuing; storage keys/ids are never included (only
+ * the action name), so no playlist/profile names can leak.
+ */
+function reportStorageFailure(
+  action: string,
+  error: unknown,
+  context: Record<string, unknown> = {},
+): void {
+  reportFeatureError("storage", action, error, context);
+}
 
 const STORAGE_KEYS = {
   PLAYLISTS: "zenowatch_playlists",
@@ -171,6 +185,7 @@ export async function getPlaylistList(): Promise<PlaylistInfo[]> {
     return data ? JSON.parse(data) : [];
   } catch (error) {
     console.error("Error getting playlist list:", error);
+    reportStorageFailure("get-list", error);
     return [];
   }
 }
@@ -185,6 +200,7 @@ export async function savePlaylistList(
     );
   } catch (error) {
     console.error("Error saving playlist list:", error);
+    reportStorageFailure("save-list", error);
   }
 }
 
@@ -193,6 +209,7 @@ export async function getActivePlaylistId(): Promise<string | null> {
     return await AsyncStorage.getItem(STORAGE_KEYS.ACTIVE_PLAYLIST_ID);
   } catch (error) {
     console.error("Error getting active playlist:", error);
+    reportStorageFailure("get-active", error);
     return null;
   }
 }
@@ -202,6 +219,7 @@ export async function setActivePlaylistId(id: string): Promise<void> {
     await AsyncStorage.setItem(STORAGE_KEYS.ACTIVE_PLAYLIST_ID, id);
   } catch (error) {
     console.error("Error setting active playlist:", error);
+    reportStorageFailure("set-active", error);
   }
 }
 
@@ -216,6 +234,7 @@ export async function clearAllData(): Promise<void> {
     }
   } catch (error) {
     console.error("Error clearing all data:", error);
+    reportStorageFailure("clear-all", error);
   }
 }
 
@@ -259,6 +278,11 @@ export async function savePlaylist(
           chunkError.code === 13
         ) {
           console.warn(`Storage full at chunk ${i}, stopping save`);
+          reportStorageFailure(
+            "save-playlist",
+            new Error("Device storage is full"),
+            { chunk: i },
+          );
           meta.chunkCount = i;
           meta.totalChannels = i * CHUNK_SIZE;
           await AsyncStorage.setItem(
@@ -291,6 +315,7 @@ export async function savePlaylist(
     await setActivePlaylistId(playlist.id);
   } catch (error: any) {
     console.error("Error saving playlist:", error);
+    reportStorageFailure("save-playlist", error);
     if (error.message?.includes("disk is full") || error.code === 13) {
       throw new Error(
         "Device storage is full. Please free up some space or use a smaller playlist.",
@@ -326,6 +351,10 @@ export async function getPlaylist(
         }
       } catch (chunkError) {
         console.warn(`Error reading chunk ${i}:`, chunkError);
+        reportStorageFailure("get-playlist", chunkError, {
+          chunk: i,
+          partial: true,
+        });
       }
     }
 
@@ -352,6 +381,7 @@ export async function getPlaylist(
     };
   } catch (error) {
     console.error("Error getting playlist:", error);
+    reportStorageFailure("get-playlist", error);
     return null;
   }
 }
@@ -384,6 +414,7 @@ export async function deletePlaylist(playlistId: string): Promise<void> {
     }
   } catch (error) {
     console.error("Error deleting playlist:", error);
+    reportStorageFailure("del-playlist", error);
   }
 }
 
@@ -419,6 +450,7 @@ export async function updatePlaylistInfo(
     }
   } catch (error) {
     console.error("Error updating playlist info:", error);
+    reportStorageFailure("update-info", error);
     throw error;
   }
 }
@@ -438,6 +470,7 @@ export async function clearPlaylist(): Promise<void> {
     await AsyncStorage.removeItem(STORAGE_KEYS.ACTIVE_PLAYLIST_ID);
   } catch (error) {
     console.error("Error clearing playlist:", error);
+    reportStorageFailure("clear-playlist", error);
   }
 }
 
@@ -447,6 +480,7 @@ export async function getFavorites(): Promise<string[]> {
     return data ? JSON.parse(data) : [];
   } catch (error) {
     console.error("Error getting favorites:", error);
+    reportStorageFailure("get-favorites", error);
     return [];
   }
 }
@@ -459,6 +493,7 @@ export async function saveFavorites(favorites: string[]): Promise<void> {
     );
   } catch (error) {
     console.error("Error saving favorites:", error);
+    reportStorageFailure("save-favorites", error);
   }
 }
 
@@ -480,6 +515,7 @@ export async function getRecentChannels(): Promise<string[]> {
     return data ? JSON.parse(data) : [];
   } catch (error) {
     console.error("Error getting recent channels:", error);
+    reportStorageFailure("get-recent", error);
     return [];
   }
 }
@@ -493,6 +529,7 @@ export async function addRecentChannel(channelId: string): Promise<void> {
     await AsyncStorage.setItem(STORAGE_KEYS.RECENT, JSON.stringify(recent));
   } catch (error) {
     console.error("Error adding recent channel:", error);
+    reportStorageFailure("add-recent", error);
   }
 }
 
@@ -504,6 +541,7 @@ export async function getSettings(): Promise<AppSettings> {
       : DEFAULT_SETTINGS;
   } catch (error) {
     console.error("Error getting settings:", error);
+    reportStorageFailure("get-settings", error);
     return DEFAULT_SETTINGS;
   }
 }
@@ -513,6 +551,7 @@ export async function saveSettings(settings: AppSettings): Promise<void> {
     await AsyncStorage.setItem(STORAGE_KEYS.SETTINGS, JSON.stringify(settings));
   } catch (error) {
     console.error("Error saving settings:", error);
+    reportStorageFailure("save-settings", error);
   }
 }
 
@@ -521,6 +560,7 @@ export async function getLastPlayedChannel(): Promise<string | null> {
     return await AsyncStorage.getItem(STORAGE_KEYS.LAST_PLAYED);
   } catch (error) {
     console.error("Error getting last played:", error);
+    reportStorageFailure("get-last-played", error);
     return null;
   }
 }
@@ -530,6 +570,7 @@ export async function setLastPlayedChannel(channelId: string): Promise<void> {
     await AsyncStorage.setItem(STORAGE_KEYS.LAST_PLAYED, channelId);
   } catch (error) {
     console.error("Error setting last played:", error);
+    reportStorageFailure("set-last-played", error);
   }
 }
 
@@ -539,6 +580,7 @@ export async function getFavoriteCategories(): Promise<string[]> {
     return data ? JSON.parse(data) : [];
   } catch (error) {
     console.error("Error getting favorite categories:", error);
+    reportStorageFailure("get-fav-cats", error);
     return [];
   }
 }
@@ -553,6 +595,7 @@ export async function saveFavoriteCategories(
     );
   } catch (error) {
     console.error("Error saving favorite categories:", error);
+    reportStorageFailure("save-fav-cats", error);
   }
 }
 
@@ -578,6 +621,7 @@ export async function getNetworkStreamConfig(): Promise<NetworkStreamConfig> {
       : DEFAULT_NETWORK_STREAM;
   } catch (error) {
     console.error("Error getting network stream config:", error);
+    reportStorageFailure("get-net-config", error);
     return DEFAULT_NETWORK_STREAM;
   }
 }
@@ -592,6 +636,7 @@ export async function saveNetworkStreamConfig(
     );
   } catch (error) {
     console.error("Error saving network stream config:", error);
+    reportStorageFailure("save-net-config", error);
   }
 }
 
@@ -605,6 +650,7 @@ export async function getChannelPlayerEngine(
     return (data as PlayerEngine) || null;
   } catch (error) {
     console.error("Error getting channel player engine:", error);
+    reportStorageFailure("get-chan-engine", error);
     return null;
   }
 }
@@ -620,5 +666,6 @@ export async function setChannelPlayerEngine(
     );
   } catch (error) {
     console.error("Error setting channel player engine:", error);
+    reportStorageFailure("set-chan-engine", error);
   }
 }

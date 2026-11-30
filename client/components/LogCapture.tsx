@@ -11,6 +11,11 @@ import {
 import { installNetworkLogging } from "@/lib/networkLog";
 import { getPendingCrashes } from "../../modules/crash-handler/src";
 import {
+  reportCrash,
+  reportFeatureError,
+  flushErrorReports,
+} from "@/lib/errorReporter";
+import {
   startLogcatCapture,
   stopLogcatCapture,
   addLogcatLineListener,
@@ -122,7 +127,19 @@ function attachGlobalExceptionHandler(): () => void {
           error?.stack ?? ""
         }`,
       });
-      if (isFatal) flushLogs();
+      if (isFatal) {
+        // Fatal JS error — crash report (source "js"). The global
+        // catcher installed in index.js reports it too; the
+        // reporter's 5-minute dedupe keeps the single copy.
+        reportCrash({
+          message: `${error?.name ?? "Error"}: ${error?.message ?? ""}`,
+          stacktrace: error?.stack,
+          source: "js",
+        });
+        flushLogs();
+      } else {
+        reportFeatureError("app", "uncaught-js", error);
+      }
     } catch {
       // ignore
     }
@@ -265,7 +282,10 @@ export function LogCapture(): null {
 
     // Pull native crash traces written by modules/crash-handler on a prior
     // run, then push them into the ring buffer so they appear at the top
-    // of the in-app log viewer as fatal/crash entries.
+    // of the in-app log viewer as fatal/crash entries — and file them
+    // as crash reports (source "native") so they reach the server.
+    // (Crashes the native handler already sent synchronously have their
+    // file deleted and never reach this point — no double report.)
     getPendingCrashes()
       .then((crashes) => {
         for (const c of crashes) {
@@ -276,11 +296,20 @@ export function LogCapture(): null {
             tag: "NativeCrashHandler",
             message: `${c.filename}\n${c.content}`,
           });
+          reportCrash({
+            message: `Native crash file ${c.filename}`,
+            stacktrace: c.content,
+            source: "native",
+          });
         }
       })
       .catch(() => {
         // module unavailable (non-Android, pre-prebuild) — silently skip
       });
+
+    // Send any reports queued by previous sessions (including reports
+    // that were queued to files moments before a crash/force-stop).
+    void flushErrorReports();
 
     // Start streaming native logcat lines (own-PID logs are readable on
     // every supported Android version). Lines arrive in batches; each is
@@ -306,8 +335,10 @@ export function LogCapture(): null {
 
     // Flush the ring buffer to disk whenever the app leaves the
     // foreground, so a crash/force-stop doesn't lose the last lines.
+    // Also retry sending queued error reports when we come back.
     const appStateSub = AppState.addEventListener("change", (state) => {
       if (state !== "active") flushLogs();
+      else void flushErrorReports();
     });
 
     return () => {

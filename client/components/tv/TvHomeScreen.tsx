@@ -1,23 +1,65 @@
-import React, { useCallback, useMemo } from "react";
-import { View, StyleSheet, ScrollView } from "react-native";
-import { FlashList } from "@shopify/flash-list";
-import { Image } from "expo-image";
+import React, { useCallback, useState } from "react";
+import {
+  ActivityIndicator,
+  AppState,
+  BackHandler,
+  StyleSheet,
+  Text,
+  View,
+} from "react-native";
 import { Ionicons } from "@expo/vector-icons";
-import { useNavigation } from "@react-navigation/native";
+import { useFocusEffect, useNavigation } from "@react-navigation/native";
 import { NativeStackNavigationProp } from "@react-navigation/native-stack";
+import * as Application from "expo-application";
+import Constants from "expo-constants";
+import * as ScreenOrientation from "expo-screen-orientation";
+import Svg, {
+  Defs,
+  LinearGradient,
+  Rect,
+  Stop,
+  Text as SvgText,
+} from "react-native-svg";
 
-import { ThemedText } from "@/components/ThemedText";
 import { TVFocusablePressable } from "@/components/TVFocusablePressable";
 import { usePlaylist } from "@/context/PlaylistContext";
-import { useTheme } from "@/hooks/useTheme";
-import { useFlashListFocus } from "@/hooks/useFlashListFocus";
-import { Colors, Spacing } from "@/constants/theme";
-import { createTvPalette } from "./tvPalette";
-import { Channel } from "@/types/playlist";
+import { useImmersiveFullscreen } from "@/hooks/useImmersiveFullscreen";
 import { RootStackParamList } from "@/navigation/RootStackNavigator";
 import { TvTabName } from "./TvTopNav";
 
-const placeholderImage = require("../../../assets/images/placeholder-channel.png");
+// ---------------------------------------------------------------------------
+// Zeno Watch home menu (v1.0.1) — reproduces the reference mockup:
+// dark navy background, gold→cyan gradient logo and tile borders, big Live
+// tile on the left, Movies / Series / Account / Change Playlist in the
+// middle, Settings / Reload / EXIT on the right, playlist expiry top-right
+// and the app version bottom-right. No logo image is used — the logo is
+// text (a gradient SVG "Z" + gradient "Zeno Watch" letters).
+// ---------------------------------------------------------------------------
+
+const NAVY_BG = "#080E2B";
+const PANEL_BG = "#0E1538";
+const PANEL_BG_FOCUSED = "#1A2360";
+const GOLD = "#FFD76A";
+const GOLD_LIGHT = "#FFE9A8";
+const CYAN = "#4DD0E1";
+const CYAN_LIGHT = "#8FE9F2";
+const ICON_COLOR = "#FFE9A8";
+const LABEL_COLOR = "#FFFFFF";
+const MUTED_TEXT = "#EDF2FA";
+
+// "Zeno Watch" letters coloured along the gold→cyan gradient.
+const LOGO_LETTERS: { char: string; color: string }[] = [
+  { char: "Z", color: "#FFD76A" },
+  { char: "e", color: "#EBD677" },
+  { char: "n", color: "#D7D584" },
+  { char: "o", color: "#C4D592" },
+  { char: " ", color: "#B0D49F" },
+  { char: "W", color: "#9CD3AC" },
+  { char: "a", color: "#88D2B9" },
+  { char: "t", color: "#75D2C7" },
+  { char: "c", color: "#61D1D4" },
+  { char: "h", color: "#4DD0E1" },
+];
 
 type NavigationProp = NativeStackNavigationProp<RootStackParamList>;
 
@@ -27,299 +69,417 @@ interface TvHomeScreenProps {
 
 export function TvHomeScreen({ onNavigateTab }: TvHomeScreenProps) {
   const navigation = useNavigation<NavigationProp>();
-  const { theme } = useTheme();
-  const { playlist, favorites, recentChannels } = usePlaylist();
-  const styles = useMemo(() => createStyles(theme), [theme]);
+  const { refreshPlaylist, isLoadingPlaylist } = usePlaylist();
 
-  const recentFocus = useFlashListFocus<Channel>();
-  const favoriteFocus = useFlashListFocus<Channel>();
-  const channelById = useMemo(
-    () => new Map(playlist?.channels.map((channel) => [channel.id, channel])),
-    [playlist],
-  );
-  const favoriteIds = useMemo(() => new Set(favorites), [favorites]);
+  // Dynamic app version — never hardcoded (same source SettingsScreen uses).
+  const appVersion =
+    Application.nativeApplicationVersion ||
+    Constants.expoConfig?.version ||
+    "1.0.0";
 
-  const favoriteChannelList = useMemo(() => {
-    if (!playlist) return [];
-    return playlist.channels.filter((channel) => favoriteIds.has(channel.id));
-  }, [playlist, favoriteIds]);
+  // Full screen (immersive sticky) while this menu is focused; re-applied
+  // on every focus gain and app resume, restored when the menu is left.
+  useImmersiveFullscreen();
 
-  const recentChannelList = useMemo(() => {
-    if (!playlist) return [] as Channel[];
-    return recentChannels
-      .map((id) => channelById.get(id))
-      .filter((c): c is Channel => Boolean(c));
-  }, [playlist, recentChannels, channelById]);
+  // Force landscape + keep re-asserting it while the menu is focused.
+  // A short deferred re-lock wins the race if the app-level policy
+  // re-applies a different lock when returning from the player. The cleanup
+  // deliberately does NOT unlock or restore another orientation: whatever
+  // screen comes next (the player included) owns orientation from here.
+  // (The app-wide landscape policy lives in App.tsx — this local lock is
+  // intentionally redundant with it, so the menu stays landscape even
+  // without the global policy.)
+  useFocusEffect(
+    useCallback(() => {
+      let cancelled = false;
+      let relockTimer: ReturnType<typeof setTimeout> | undefined;
 
-  const handleChannelPress = useCallback(
-    (ch: Channel) => {
-      navigation.navigate("Player", { channelId: ch.id });
-    },
-    [navigation],
+      const lockLandscape = async () => {
+        try {
+          await ScreenOrientation.lockAsync(
+            ScreenOrientation.OrientationLock.LANDSCAPE,
+          );
+        } catch (error) {
+          console.log("Landscape lock not supported:", error);
+        }
+      };
+
+      void lockLandscape();
+      relockTimer = setTimeout(() => {
+        if (!cancelled) void lockLandscape();
+      }, 350);
+      const subscription = AppState.addEventListener("change", (state) => {
+        if (state === "active" && !cancelled) void lockLandscape();
+      });
+
+      return () => {
+        cancelled = true;
+        if (relockTimer) clearTimeout(relockTimer);
+        subscription.remove();
+      };
+    }, []),
   );
-  const focusRecent = recentFocus.focusOn;
-  const focusFavorite = favoriteFocus.focusOn;
-  const renderRecent = useCallback(
-    ({ item: channel, index }: { item: Channel; index: number }) => (
-      <ChannelCardTv
-        channel={channel}
-        onPress={() => handleChannelPress(channel)}
-        onFocused={() => focusRecent(index)}
-      />
-    ),
-    [focusRecent, handleChannelPress],
-  );
-  const renderFavorite = useCallback(
-    ({ item: channel, index }: { item: Channel; index: number }) => (
-      <ChannelCardTv
-        channel={channel}
-        onPress={() => handleChannelPress(channel)}
-        onFocused={() => focusFavorite(index)}
-      />
-    ),
-    [focusFavorite, handleChannelPress],
-  );
+
+  const handleReload = useCallback(() => {
+    void refreshPlaylist();
+  }, [refreshPlaylist]);
+
+  const handleExit = useCallback(() => {
+    // No in-app exit screen exists; this is the platform-standard exit.
+    BackHandler.exitApp();
+  }, []);
 
   return (
-    <ScrollView
-      style={styles.container}
-      contentContainerStyle={styles.contentContainer}
-      showsVerticalScrollIndicator={false}
-    >
-      {/* Quick Action Tiles */}
-      <View style={styles.quickTilesRow}>
-        <QuickTile
-          icon="tv"
-          title="Live TV"
-          subtitle={`${playlist?.channels.length || 0} channels`}
+    <View style={styles.root}>
+      {/* Playlist expiry — the app stores no expiry data, so show the
+          mockup's "unlimited" line. */}
+      <Text style={styles.expiryText}>
+        Current playlist expires: unlimited
+      </Text>
+
+      {/* Text logo: gradient SVG "Z" + gradient "Zeno Watch" letters. */}
+      <View style={styles.logoRow}>
+        <Svg width={84} height={100} viewBox="0 0 84 100">
+          <Defs>
+            <LinearGradient
+              id="zenoWatchLogoZ"
+              x1="0"
+              y1="0"
+              x2="1"
+              y2="1"
+            >
+              <Stop offset="0" stopColor={GOLD} />
+              <Stop offset="1" stopColor={CYAN} />
+            </LinearGradient>
+          </Defs>
+          <SvgText
+            x={42}
+            y={86}
+            fontSize={92}
+            fontFamily="Rubik_700Bold"
+            textAnchor="middle"
+            fill="url(#zenoWatchLogoZ)"
+          >
+            Z
+          </SvgText>
+        </Svg>
+        <Text style={styles.logoText}>
+          {LOGO_LETTERS.map((letter, index) => (
+            <Text key={index} style={{ color: letter.color }}>
+              {letter.char}
+            </Text>
+          ))}
+        </Text>
+      </View>
+
+      {/* Menu grid — Live spans both rows on the left, exactly as in the
+          mockup; the middle columns hold Movies/Series over Account/Change
+          Playlist; the right column holds Settings/Reload/EXIT. */}
+      <View style={styles.grid}>
+        <MenuTile
+          label="Live"
+          gradId="tileGradLive"
+          layout="live"
           onPress={() => onNavigateTab("Live TV")}
-        />
-        <QuickTile
-          icon="star"
-          title="Favorites"
-          subtitle={`${favorites.length} channels`}
-          onPress={() => onNavigateTab("Favorites")}
-        />
-        <QuickTile
-          icon="search"
-          title="Search"
-          subtitle="Find any stream"
-          onPress={() => onNavigateTab("Search")}
-        />
-      </View>
+          hasTVPreferredFocus
+        >
+          <View style={styles.liveIconBox}>
+            <Ionicons name="tv" size={128} color={ICON_COLOR} />
+            <View style={styles.livePlayOverlay} pointerEvents="none">
+              <Ionicons name="play" size={44} color={ICON_COLOR} />
+            </View>
+          </View>
+        </MenuTile>
 
-      {/* Recently Watched */}
-      {recentChannelList.length > 0 && (
-        <View style={styles.sectionContainer}>
-          <ThemedText type="h4" style={styles.sectionTitle}>
-            Recently Watched
-          </ThemedText>
-          <FlashList
-            ref={recentFocus.listRef}
-            data={recentChannelList}
-            keyExtractor={(channel) => channel.id}
-            horizontal
-            contentContainerStyle={styles.channelRow}
-            showsHorizontalScrollIndicator={false}
-            drawDistance={400}
-            onViewableItemsChanged={recentFocus.onViewableItemsChanged}
-            renderItem={renderRecent}
-          />
+        <View style={styles.column}>
+          <MenuTile
+            label="Movies"
+            gradId="tileGradMovies"
+            layout="square"
+            onPress={() => onNavigateTab("Movies")}
+          >
+            <Ionicons
+              name="play-circle-outline"
+              size={76}
+              color={ICON_COLOR}
+            />
+          </MenuTile>
+          <MenuTile
+            label="Account"
+            gradId="tileGradAccount"
+            layout="square"
+            onPress={() => onNavigateTab("Settings")}
+          >
+            <Ionicons name="people-outline" size={76} color={ICON_COLOR} />
+          </MenuTile>
         </View>
-      )}
 
-      {/* Favorite Channels */}
-      <View style={styles.sectionContainer}>
-        <ThemedText type="h4" style={styles.sectionTitle}>
-          Favorite Channels
-        </ThemedText>
-        {favoriteChannelList.length === 0 ? (
-          <ThemedText type="body" style={styles.emptyText}>
-            No favorite channels yet. Long-press any channel in Live TV to add
-            it.
-          </ThemedText>
-        ) : (
-          <FlashList
-            ref={favoriteFocus.listRef}
-            data={favoriteChannelList}
-            keyExtractor={(channel) => channel.id}
-            horizontal
-            contentContainerStyle={styles.channelRow}
-            showsHorizontalScrollIndicator={false}
-            drawDistance={400}
-            onViewableItemsChanged={favoriteFocus.onViewableItemsChanged}
-            renderItem={renderFavorite}
-          />
-        )}
+        <View style={styles.column}>
+          <MenuTile
+            label="Series"
+            gradId="tileGradSeries"
+            layout="square"
+            onPress={() => onNavigateTab("Series")}
+          >
+            <Ionicons name="film-outline" size={76} color={ICON_COLOR} />
+          </MenuTile>
+          <MenuTile
+            label="Change Playlist"
+            gradId="tileGradChangePlaylist"
+            layout="square"
+            onPress={() => navigation.navigate("Setup", { fromSettings: true })}
+          >
+            <View style={styles.changePlaylistIconBox}>
+              <Ionicons
+                name="people-outline"
+                size={72}
+                color={ICON_COLOR}
+              />
+              <Ionicons
+                name="swap-horizontal-outline"
+                size={28}
+                color={ICON_COLOR}
+                style={styles.changePlaylistSwapIcon}
+              />
+            </View>
+          </MenuTile>
+        </View>
+
+        <View style={styles.column}>
+          <MenuTile
+            label="Settings"
+            gradId="tileGradSettings"
+            layout="row"
+            onPress={() => onNavigateTab("Settings")}
+          >
+            <Ionicons name="settings-outline" size={38} color={ICON_COLOR} />
+          </MenuTile>
+          <MenuTile
+            label="Reload"
+            gradId="tileGradReload"
+            layout="row"
+            onPress={handleReload}
+            disabled={isLoadingPlaylist}
+          >
+            {isLoadingPlaylist ? (
+              <ActivityIndicator size="large" color={GOLD} />
+            ) : (
+              <Ionicons name="refresh-outline" size={38} color={ICON_COLOR} />
+            )}
+          </MenuTile>
+          <MenuTile
+            label="EXIT"
+            gradId="tileGradExit"
+            layout="row"
+            onPress={handleExit}
+          >
+            <Ionicons name="exit-outline" size={38} color={ICON_COLOR} />
+          </MenuTile>
+        </View>
       </View>
-    </ScrollView>
+
+      <Text style={styles.versionText}>v{appVersion}</Text>
+    </View>
   );
 }
 
-function QuickTile({
-  icon,
-  title,
-  subtitle,
+type TileLayout = "live" | "square" | "row";
+
+function MenuTile({
+  label,
+  gradId,
+  layout,
   onPress,
+  hasTVPreferredFocus,
+  disabled,
+  children,
 }: {
-  icon: keyof typeof Ionicons.glyphMap;
-  title: string;
-  subtitle: string;
+  label: string;
+  gradId: string;
+  layout: TileLayout;
   onPress: () => void;
+  hasTVPreferredFocus?: boolean;
+  disabled?: boolean;
+  children: React.ReactNode;
 }) {
-  const { theme } = useTheme();
-  const styles = useMemo(() => createStyles(theme), [theme]);
-  const c = useMemo(() => createTvPalette(theme), [theme]);
+  const [focused, setFocused] = useState(false);
 
   return (
     <TVFocusablePressable
       onPress={onPress}
-      accessibilityLabel={title}
-      baseStyle={styles.quickTile}
-      focusedStyle={styles.quickTileFocused}
+      hasTVPreferredFocus={hasTVPreferredFocus}
+      disabled={disabled}
+      accessibilityLabel={label}
+      accessibilityRole="button"
+      onFocusChange={setFocused}
+      baseStyle={[
+        styles.tile,
+        layout === "live" && styles.liveTile,
+        layout === "row" && styles.rowTile,
+        disabled && styles.tileDisabled,
+      ]}
+      focusedStyle={styles.tileFocused}
     >
-      <View style={styles.tileIconContainer}>
-        <Ionicons name={icon} size={24} color={c.accent} />
-      </View>
-      <ThemedText type="body" style={styles.tileTitle}>
-        {title}
-      </ThemedText>
-      <ThemedText type="caption" style={styles.tileSubtitle}>
-        {subtitle}
-      </ThemedText>
-    </TVFocusablePressable>
-  );
-}
-
-const ChannelCardTv = React.memo(function ChannelCardTv({
-  channel,
-  onPress,
-  onFocused,
-}: {
-  channel: Channel;
-  onPress: () => void;
-  onFocused: () => void;
-}) {
-  const { theme } = useTheme();
-  const styles = useMemo(() => createStyles(theme), [theme]);
-
-  return (
-    <TVFocusablePressable
-      onPress={onPress}
-      onFocusChange={(f) => {
-        if (f) onFocused();
-      }}
-      accessibilityLabel={channel.name}
-      baseStyle={styles.channelCard}
-      focusedStyle={styles.channelCardFocused}
-    >
-      <View style={styles.cardLogoBox}>
-        <Image
-          source={channel.logo ? { uri: channel.logo } : placeholderImage}
-          style={styles.cardLogo}
-          contentFit="contain"
-          placeholder={placeholderImage}
+      {/* Gradient border (gold→cyan) drawn as an SVG rounded rect — React
+          Native borders cannot be gradients. Brightens while focused. */}
+      <Svg style={styles.tileBorderSvg}>
+        <Defs>
+          <LinearGradient id={gradId} x1="0" y1="0" x2="1" y2="1">
+            <Stop offset="0" stopColor={focused ? GOLD_LIGHT : GOLD} />
+            <Stop offset="1" stopColor={focused ? CYAN_LIGHT : CYAN} />
+          </LinearGradient>
+        </Defs>
+        <Rect
+          x={0}
+          y={0}
+          width="100%"
+          height="100%"
+          rx={18}
+          fill="none"
+          stroke={`url(#${gradId})`}
+          strokeWidth={focused ? 5 : 4}
         />
+      </Svg>
+      <View
+        style={[
+          styles.tileContent,
+          layout === "row" && styles.rowTileContent,
+        ]}
+      >
+        {children}
+        <Text
+          style={[styles.tileLabel, layout === "live" && styles.liveLabel]}
+        >
+          {label}
+        </Text>
       </View>
-      <ThemedText type="small" numberOfLines={1} style={styles.cardChannelName}>
-        {channel.name}
-      </ThemedText>
-      <ThemedText type="caption" numberOfLines={1} style={styles.cardCategory}>
-        {channel.group || "Live TV"}
-      </ThemedText>
     </TVFocusablePressable>
   );
-});
-
-function createStyles(theme: typeof Colors.dark) {
-  const c = createTvPalette(theme);
-  return StyleSheet.create({
-    container: {
-      flex: 1,
-      backgroundColor: "transparent",
-    },
-    contentContainer: {
-      paddingHorizontal: Spacing.xl,
-      paddingTop: Spacing.md,
-      paddingBottom: Spacing["3xl"],
-    },
-    quickTilesRow: {
-      flexDirection: "row",
-      gap: Spacing.md,
-      marginBottom: Spacing.xl,
-    },
-    quickTile: {
-      flex: 1,
-      backgroundColor: c.panel,
-      padding: Spacing.md,
-    },
-    quickTileFocused: {
-      backgroundColor: c.focusFillStrong,
-    },
-    tileIconContainer: {
-      width: 44,
-      height: 44,
-      borderRadius: 12,
-      backgroundColor: c.accentTint,
-      alignItems: "center",
-      justifyContent: "center",
-      marginBottom: Spacing.sm,
-    },
-    tileTitle: {
-      color: c.text,
-      fontWeight: "700",
-      fontSize: 16,
-    },
-    tileSubtitle: {
-      color: c.text50,
-      marginTop: 2,
-    },
-    sectionContainer: {
-      marginBottom: Spacing.xl,
-    },
-    sectionTitle: {
-      color: c.text,
-      fontSize: 18,
-      fontWeight: "700",
-      marginBottom: Spacing.md,
-    },
-    channelRow: {
-      flexDirection: "row",
-      gap: Spacing.md,
-    },
-    channelCard: {
-      width: 170,
-      backgroundColor: c.panel,
-      padding: Spacing.sm,
-    },
-    channelCardFocused: {
-      backgroundColor: c.focusFillStrong,
-    },
-    cardLogoBox: {
-      width: "100%",
-      height: 90,
-      backgroundColor: c.inset,
-      borderRadius: 10,
-      alignItems: "center",
-      justifyContent: "center",
-      marginBottom: Spacing.xs,
-      padding: 6,
-    },
-    cardLogo: {
-      width: "100%",
-      height: "100%",
-    },
-    cardChannelName: {
-      color: c.text,
-      fontWeight: "700",
-    },
-    cardCategory: {
-      color: c.text50,
-      marginTop: 2,
-    },
-    emptyText: {
-      color: c.text45,
-      paddingVertical: Spacing.sm,
-    },
-  });
 }
+
+const styles = StyleSheet.create({
+  root: {
+    flex: 1,
+    backgroundColor: NAVY_BG,
+    paddingHorizontal: 56,
+    paddingTop: 20,
+    paddingBottom: 20,
+  },
+  expiryText: {
+    alignSelf: "flex-end",
+    color: MUTED_TEXT,
+    fontSize: 20,
+    fontFamily: "Rubik_400Regular",
+  },
+  logoRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    marginTop: 2,
+  },
+  logoText: {
+    fontSize: 52,
+    fontFamily: "Rubik_700Bold",
+    letterSpacing: 0.5,
+  },
+  grid: {
+    flex: 1,
+    flexDirection: "row",
+    gap: 16,
+    marginTop: 18,
+  },
+  column: {
+    flex: 1,
+    gap: 16,
+  },
+  tile: {
+    flex: 1,
+    backgroundColor: PANEL_BG,
+    borderRadius: 18,
+    overflow: "hidden",
+  },
+  liveTile: {
+    flex: 1.5,
+    shadowColor: GOLD,
+    shadowOpacity: 0.45,
+    shadowRadius: 18,
+    shadowOffset: { width: 0, height: 0 },
+    elevation: 8,
+  },
+  rowTile: {
+    flex: 1,
+  },
+  tileDisabled: {
+    opacity: 0.6,
+  },
+  tileFocused: {
+    backgroundColor: PANEL_BG_FOCUSED,
+    transform: [{ scale: 1.03 }],
+    shadowColor: GOLD,
+    shadowOpacity: 0.7,
+    shadowRadius: 22,
+    shadowOffset: { width: 0, height: 0 },
+    elevation: 12,
+  },
+  tileBorderSvg: {
+    position: "absolute",
+    top: 1,
+    left: 1,
+    right: 1,
+    bottom: 1,
+  },
+  tileContent: {
+    flex: 1,
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 14,
+    padding: 12,
+  },
+  rowTileContent: {
+    flexDirection: "row",
+    justifyContent: "flex-start",
+    gap: 20,
+    paddingHorizontal: 26,
+  },
+  tileLabel: {
+    color: LABEL_COLOR,
+    fontSize: 24,
+    fontFamily: "Rubik_500Medium",
+    textAlign: "center",
+  },
+  liveLabel: {
+    fontSize: 32,
+  },
+  liveIconBox: {
+    width: 160,
+    height: 140,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  livePlayOverlay: {
+    position: "absolute",
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  changePlaylistIconBox: {
+    position: "relative",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  changePlaylistSwapIcon: {
+    position: "absolute",
+    top: -6,
+    right: -14,
+  },
+  versionText: {
+    alignSelf: "flex-end",
+    color: MUTED_TEXT,
+    fontSize: 20,
+    fontFamily: "Rubik_400Regular",
+    marginTop: 14,
+  },
+});

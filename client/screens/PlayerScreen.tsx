@@ -15,6 +15,7 @@ import { Ionicons } from "@expo/vector-icons";
 import * as Haptics from "expo-haptics";
 
 import { ThemedText } from "@/components/ThemedText";
+import { useImmersiveFullscreen } from "@/hooks/useImmersiveFullscreen";
 import {
   AdvancedVideoPlayer,
   VideoQuality,
@@ -39,44 +40,16 @@ const DEFAULT_QUALITIES: VideoQuality[] = [
   { label: "360p", resolution: "360p", bitrate: 500000 },
 ];
 
-let NavigationBarModule: any = null;
-
-async function loadNavigationBarModule() {
-  if (Platform.OS === "android" && !NavigationBarModule) {
-    try {
-      NavigationBarModule = require("expo-navigation-bar");
-    } catch (e) {
-      console.log("Navigation bar module not available");
-    }
-  }
-}
-
-async function hideNavigationBar() {
-  if (Platform.OS === "android" && NavigationBarModule) {
-    try {
-      await NavigationBarModule.setVisibilityAsync("hidden");
-      await NavigationBarModule.setBehaviorAsync("overlay-swipe");
-    } catch (e) {
-      console.log("Navigation bar control not available");
-    }
-  }
-}
-
-async function showNavigationBar() {
-  if (Platform.OS === "android" && NavigationBarModule) {
-    try {
-      await NavigationBarModule.setVisibilityAsync("visible");
-    } catch (e) {
-      console.log("Navigation bar control not available");
-    }
-  }
-}
-
 export default function PlayerScreen() {
   const { width, height } = useWindowDimensions();
   const navigation = useNavigation<PlayerNavigationProp>();
   const route = useRoute<PlayerRouteProp>();
   const { theme } = useTheme();
+
+  // Full player opens directly in immersive-sticky full screen and stays
+  // there (re-applied on focus gain / app resume) until the player closes.
+  useImmersiveFullscreen();
+
   const { channelId } = route.params;
 
   const {
@@ -152,15 +125,6 @@ export default function PlayerScreen() {
     }
   }, [channel]);
 
-  useEffect(() => {
-    loadNavigationBarModule().then(() => {
-      hideNavigationBar();
-    });
-    return () => {
-      showNavigationBar();
-    };
-  }, []);
-
   const handleBack = useCallback(() => {
     if (!isTV) Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     navigation.goBack();
@@ -206,6 +170,10 @@ export default function PlayerScreen() {
   );
 
   const handleError = useCallback((error: string) => {
+    // Logging only: the playback failure is filed (with engine, code,
+    // MIME, position, switch history) by AdvancedVideoPlayer's onError
+    // handler — the single reporting point, so there is no double
+    // report. See client/lib/errorReporter.ts reportPlayerError.
     console.error("Player error:", error);
   }, []);
 

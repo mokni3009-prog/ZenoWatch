@@ -39,18 +39,15 @@ import {
 } from "react-native-gesture-handler";
 import * as Haptics from "expo-haptics";
 import { useKeepAwake } from "expo-keep-awake";
-import * as ScreenOrientation from "expo-screen-orientation";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { ThemedText } from "@/components/ThemedText";
 import { useTheme } from "@/hooks/useTheme";
 import { useResponsive } from "@/hooks/useResponsive";
-import { useOrientation } from "@/hooks/useOrientation";
 import { Spacing, BorderRadius } from "@/constants/theme";
 import { parseHLSQualities, isHLSStream } from "@/lib/hls-quality-parser";
 import { parseDASHQualities, isDASHStream } from "@/lib/dash-quality-parser";
 import { parseMSSQualities, isMSSStream } from "@/lib/mss-quality-parser";
-import { setManualOrientationLock } from "@/lib/orientation";
 import { Channel } from "@/types/playlist";
 import { getChannelPlayerEngine, setChannelPlayerEngine } from "@/lib/storage";
 import {
@@ -60,6 +57,13 @@ import {
   NativeSubtitleTrack,
 } from "../../modules/tv-player/src/index";
 import { TVFocusablePressable } from "@/components/TVFocusablePressable";
+import {
+  reportPlayerError,
+  reportFeatureError,
+  parsePlayerErrorMessage,
+  describeSourceShape,
+  type EngineSwitch,
+} from "@/lib/errorReporter";
 
 const isTV = Platform.isTV;
 
@@ -211,9 +215,6 @@ export const AdvancedVideoPlayer = React.memo(function AdvancedVideoPlayer({
   // useWindowDimensions updates immediately on rotation; Dimensions.get('screen')
   // used by useResponsive can lag or return physical screen size on Android.
   const { width, height } = useWindowDimensions();
-  // Live orientation — the rotate tool button toggles between a forced
-  // landscape lock and a forced portrait lock.
-  const { isPortrait } = useOrientation();
 
   // ── Refs ─────────────────────────────────────────────────────────────────
   const tvPlayerRef = useRef<any>(null);
@@ -369,6 +370,13 @@ export const AdvancedVideoPlayer = React.memo(function AdvancedVideoPlayer({
   const consecutiveErrorCountRef = useRef(0);
   const currentEngineRef = useRef(activePlayerEngine);
   currentEngineRef.current = activePlayerEngine;
+
+  // Engine-switch history for player-error reports (newest last, capped
+  // at 10). Manual switches are marked in changePlayerEngine; switches
+  // that arrive via onEngineChange without a manual marker are native
+  // auto-fallbacks after repeated errors.
+  const engineSwitchHistoryRef = useRef<EngineSwitch[]>([]);
+  const pendingManualSwitchRef = useRef<string | null>(null);
 
   // Seek bar drag state — tracks the thumb position while the user is
   // dragging. When the drag ends we commit the seek to the player.
@@ -591,12 +599,21 @@ export const AdvancedVideoPlayer = React.memo(function AdvancedVideoPlayer({
   // ── Change player engine (saves per-channel) ──────────────────────────────
   const changePlayerEngine = useCallback(
     (engine: "exoplayer" | "vlc") => {
+      const from = currentEngineRef.current;
+      pendingManualSwitchRef.current = engine;
       setActivePlayerEngine(engine);
       if (channelId) {
         setChannelPlayerEngine(channelId, engine);
       }
       if (tvPlayerRef.current) {
-        TvPlayerCommands.setPlayerEngine(tvPlayerRef, engine);
+        void Promise.resolve(
+          TvPlayerCommands.setPlayerEngine(tvPlayerRef, engine),
+        ).catch((err) =>
+          reportFeatureError("player", "engine-switch", err, {
+            engine,
+            from,
+          }),
+        );
         setError(null);
         setIsLoading(true);
         consecutiveErrorCountRef.current = 0;
@@ -622,7 +639,13 @@ export const AdvancedVideoPlayer = React.memo(function AdvancedVideoPlayer({
     setIsLoading(true);
     setError(null);
     consecutiveErrorCountRef.current = 0;
-    TvPlayerCommands.setPlayerEngine(tvPlayerRef, activePlayerEngine);
+    void Promise.resolve(
+      TvPlayerCommands.setPlayerEngine(tvPlayerRef, activePlayerEngine),
+    ).catch((err) =>
+      reportFeatureError("player", "engine-switch", err, {
+        engine: activePlayerEngine,
+      }),
+    );
     TvPlayerCommands.loadSource(tvPlayerRef, {
       url: currentSource,
       headers: headers && Object.keys(headers).length > 0 ? headers : undefined,
@@ -737,7 +760,13 @@ export const AdvancedVideoPlayer = React.memo(function AdvancedVideoPlayer({
 
           if (!(await ensureNotificationPermission())) return;
 
-          TvPlayerCommands.enableBackgroundAudio(tvPlayerRef);
+          void Promise.resolve(
+            TvPlayerCommands.enableBackgroundAudio(tvPlayerRef),
+          ).catch((err) =>
+            reportFeatureError("player", "background", err, {
+              engine: currentEngineRef.current,
+            }),
+          );
           TvPlayerCommands.setMediaMetadata(tvPlayerRef, {
             title: title || "",
             artist: subtitle || "Live TV",
@@ -764,7 +793,13 @@ export const AdvancedVideoPlayer = React.memo(function AdvancedVideoPlayer({
 
       if (!(await ensureNotificationPermission())) return;
 
-      TvPlayerCommands.enableBackgroundAudio(tvPlayerRef);
+      void Promise.resolve(
+        TvPlayerCommands.enableBackgroundAudio(tvPlayerRef),
+      ).catch((err) =>
+        reportFeatureError("player", "background", err, {
+          engine: currentEngineRef.current,
+        }),
+      );
       TvPlayerCommands.setMediaMetadata(tvPlayerRef, {
         title: title || "",
         artist: subtitle || "Live TV",
@@ -1003,10 +1038,18 @@ export const AdvancedVideoPlayer = React.memo(function AdvancedVideoPlayer({
     isEnteringPipRef.current = true;
     void Promise.resolve(TvPlayerCommands.enterPip(tvPlayerRef))
       .then((entered) => {
-        if (entered !== true) isEnteringPipRef.current = false;
+        if (entered !== true) {
+          isEnteringPipRef.current = false;
+          reportFeatureError("player", "pip", new Error("PiP entry failed"), {
+            engine: currentEngineRef.current,
+          });
+        }
       })
-      .catch(() => {
+      .catch((err) => {
         isEnteringPipRef.current = false;
+        reportFeatureError("player", "pip", err, {
+          engine: currentEngineRef.current,
+        });
       });
     // Safety net — never leave the flag stuck if the transition event is lost
     // (unsupported OEMs, process pressure, etc.), otherwise backgrounding the
@@ -1017,23 +1060,6 @@ export const AdvancedVideoPlayer = React.memo(function AdvancedVideoPlayer({
       }
     }, 3000);
   }, [isPlaying]);
-
-  // Rotate the screen between landscape and portrait. Uses an explicit lock
-  // (not unlockAsync) so it also works when system auto-rotate is disabled.
-  const handleRotate = useCallback(async () => {
-    if (!isTV) Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-    try {
-      await ScreenOrientation.lockAsync(
-        isPortrait
-          ? ScreenOrientation.OrientationLock.LANDSCAPE
-          : ScreenOrientation.OrientationLock.PORTRAIT_UP,
-      );
-      setManualOrientationLock(!isPortrait);
-    } catch (error) {
-      console.log("Orientation lock not supported:", error);
-    }
-    scheduleHideRef.current();
-  }, [isPortrait]);
 
   // ── Channel navigation ────────────────────────────────────────────────────
   // Stop background audio before switching channels so the old stream doesn't
@@ -1297,7 +1323,12 @@ export const AdvancedVideoPlayer = React.memo(function AdvancedVideoPlayer({
               setError(null);
             }}
             onError={(e) => {
-              const msg = e.nativeEvent.message || "Stream failed to load";
+              const rawMsg = e.nativeEvent.message || "Stream failed to load";
+              // The native layer wraps structured details in a JSON
+              // envelope (engine, code/codeName, MIME, position…);
+              // plain messages fall back to the raw string.
+              const parsed = parsePlayerErrorMessage(rawMsg);
+              const msg = parsed?.display ?? rawMsg;
               setIsLoading(false);
               setIsBuffering(false);
               setError(msg);
@@ -1314,6 +1345,49 @@ export const AdvancedVideoPlayer = React.memo(function AdvancedVideoPlayer({
               ) {
                 setShowFallbackDialog(true);
               }
+              // File the playback failure with full player context.
+              // This is the single reporting point for player errors
+              // (PlayerScreen / NetworkPlayerScreen only log the
+              // message, so there is no double report).
+              const details = parsed?.details ?? {};
+              const nativeEngine =
+                typeof details.engine === "string"
+                  ? details.engine
+                  : activePlayerEngine;
+              reportPlayerError({
+                engine: nativeEngine,
+                code:
+                  typeof details.code === "string" ||
+                  typeof details.code === "number"
+                    ? details.code
+                    : undefined,
+                codeName:
+                  typeof details.codeName === "string"
+                    ? details.codeName
+                    : undefined,
+                mime: typeof details.mime === "string" ? details.mime : null,
+                // Native "vod" (positive duration seen) wins; otherwise
+                // the duration-aware effectiveIsLive decides.
+                streamType:
+                  details.streamType === "vod"
+                    ? "vod"
+                    : effectiveIsLive
+                      ? "live"
+                      : "vod",
+                positionMs:
+                  typeof details.positionMs === "number"
+                    ? details.positionMs
+                    : positionMsRef.current,
+                durationMs:
+                  typeof details.durationMs === "number"
+                    ? details.durationMs
+                    : durationMsRef.current,
+                isPlaying,
+                sourceShape: describeSourceShape(currentSource),
+                consecutiveErrors: consecutiveErrorCountRef.current,
+                switches: engineSwitchHistoryRef.current,
+                displayMessage: msg,
+              });
               onError?.(msg);
             }}
             onPlayingChange={(e) => setIsPlaying(e.nativeEvent.isPlaying)}
@@ -1354,6 +1428,22 @@ export const AdvancedVideoPlayer = React.memo(function AdvancedVideoPlayer({
               const engine = e.nativeEvent.engine;
               console.log(`Player engine changed to: ${engine}`);
               consecutiveErrorCountRef.current = 0;
+              // Record the switch for player-error reports. A switch
+              // the user requested in changePlayerEngine carries the
+              // "manual" marker; anything else is a native
+              // auto-fallback after repeated errors.
+              const from = currentEngineRef.current;
+              if (from !== engine) {
+                const reason =
+                  pendingManualSwitchRef.current === engine
+                    ? "manual"
+                    : "auto-fallback";
+                pendingManualSwitchRef.current = null;
+                engineSwitchHistoryRef.current = [
+                  ...engineSwitchHistoryRef.current.slice(-9),
+                  { from, to: engine, reason, ts: Date.now() },
+                ];
+              }
             }}
           />
 
@@ -2081,32 +2171,6 @@ export const AdvancedVideoPlayer = React.memo(function AdvancedVideoPlayer({
                 >
                   <Ionicons name="scan-outline" size={20} color="#fff" />
                 </TVFocusablePressable>
-
-                {/* Rotate screen — phones/tablets only; TV is always landscape */}
-                {!isTV ? (
-                  <TVFocusablePressable
-                    onPress={handleRotate}
-                    baseStyle={st.toolBtn}
-                    focusedStyle={{
-                      ...st.toolBtnFocused,
-                      borderColor: theme.primary,
-                    }}
-                    focusable={controlsFocusable}
-                    accessibilityLabel={
-                      isPortrait ? "Rotate to landscape" : "Rotate to portrait"
-                    }
-                  >
-                    <Ionicons
-                      name={
-                        isPortrait
-                          ? "phone-landscape-outline"
-                          : "phone-portrait-outline"
-                      }
-                      size={20}
-                      color="#fff"
-                    />
-                  </TVFocusablePressable>
-                ) : null}
               </View>
             </View>
           </View>
