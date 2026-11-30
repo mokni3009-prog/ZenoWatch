@@ -66,12 +66,17 @@ private val sharedOkHttpClient: OkHttpClient = OkHttpClient.Builder()
  */
 @UnstableApi
 private class IptvLoadErrorHandlingPolicy : LoadErrorHandlingPolicy {
+    // No fallback: single-source IPTV streams have no alternate location
+    // or track to fall back to — retry the same load instead.
+    override fun getFallbackSelectionFor(
+        fallbackOptions: LoadErrorHandlingPolicy.FallbackOptions,
+        loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo,
+    ): LoadErrorHandlingPolicy.FallbackSelection? = null
+
     override fun getRetryDelayMsFor(
         loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo,
     ): Long {
-        // Only IO failures are retryable; anything else (e.g. a
-        // non-IOException from the renderer) must fail fast.
-        if (loadErrorInfo.error !is java.io.IOException) return C.TIME_UNSET
+        // LoadErrorInfo.exception is always an IOException by construction.
         // errorCount counts failures so far (1 = first failure): allow 2 retries.
         if (loadErrorInfo.errorCount > 2) return C.TIME_UNSET
         return 1000L * loadErrorInfo.errorCount
